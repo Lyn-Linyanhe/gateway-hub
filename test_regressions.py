@@ -87,7 +87,8 @@ class GatewayTests(unittest.TestCase):
             "_trae_consumed_amount",
             "_media_link_signature", "_media_download_allowed",
             "_media_multipart_reject", "_oversized_function_names",
-            "_parse_token_remaining",
+            "_parse_token_remaining", "_codearts_workbuddy",
+            "_checkin_spec",
             "_api_key_hash", "_api_key_default_limits", "_api_keys_state",
             "_save_api_keys", "_api_key_find", "_api_key_usage_state",
             "_save_api_key_usage", "_api_key_usage_row", "_api_key_usage_add",
@@ -114,6 +115,7 @@ class GatewayTests(unittest.TestCase):
              "ESTIMATE_EXCLUDED": constant(ROOT / "router.py", "ESTIMATE_EXCLUDED"),
              "CODECARTS_FUNCTION_NAME_LIMIT":
                  constant(ROOT / "router.py", "CODECARTS_FUNCTION_NAME_LIMIT"),
+             "CHECKIN_PATHS": constant(ROOT / "router.py", "CHECKIN_PATHS"),
              "_estimate_context": type("EstimateContext", (), {})(),
              "os": __import__('os'), "HERE": str(ROOT),
              "_config_lock": threading.RLock(),
@@ -1173,7 +1175,7 @@ class GatewayTests(unittest.TestCase):
             def read(self): return b'{"status":"ok"}'
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
-                          '_known_num', '_raccoon_points_audit'},
+                          '_known_num', '_raccoon_points_audit', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867',
@@ -1246,7 +1248,7 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
                           '_known_num', '_epoch_seconds', '_expiry_row',
-                          '_raccoon_points_audit'},
+                          '_raccoon_points_audit', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867'}]},
@@ -1287,7 +1289,7 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
                           '_known_num', '_epoch_seconds', '_expiry_row',
-                          '_raccoon_points_audit'},
+                          '_raccoon_points_audit', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867'}]},
@@ -1320,7 +1322,7 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
                           '_known_num', '_epoch_seconds', '_expiry_row',
-                          '_raccoon_points_audit'},
+                          '_raccoon_points_audit', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867'}]},
@@ -1346,7 +1348,7 @@ class GatewayTests(unittest.TestCase):
         （上游 WAF 拦截非浏览器客户端）。快照缺失 ≠ 余额为零。
         """
         scope = isolated(ROOT / 'router.py',
-                         {'normalize_codearts', '_shanghai_today', '_iso_epoch'},
+                         {'normalize_codearts', '_shanghai_today', '_iso_epoch', '_known_num'},
                          {'datetime': datetime, 'time': time, 'os': __import__('os'),
                           'json': json,
                           '_codearts_credits_snapshot': lambda: None})
@@ -1379,7 +1381,7 @@ class GatewayTests(unittest.TestCase):
                 "expiring": 0.0, "end_date": "2026-12-27",
                 "synced_at": now - 60, "stale": False, "basic": {}, "bonus": {}}
         scope = isolated(ROOT / 'router.py',
-                         {'normalize_codearts', '_shanghai_today', '_iso_epoch'},
+                         {'normalize_codearts', '_shanghai_today', '_iso_epoch', '_known_num'},
                          {'datetime': datetime, 'time': time, 'os': __import__('os'),
                           'json': json,
                           '_codearts_credits_snapshot': lambda: snap})
@@ -1401,7 +1403,7 @@ class GatewayTests(unittest.TestCase):
                 "end_date": "2026-12-27", "synced_at": now - 30 * 3600,
                 "stale": True, "basic": {}, "bonus": {}}
         scope = isolated(ROOT / 'router.py',
-                         {'normalize_codearts', '_shanghai_today', '_iso_epoch'},
+                         {'normalize_codearts', '_shanghai_today', '_iso_epoch', '_known_num'},
                          {'datetime': datetime, 'time': time, 'os': __import__('os'),
                           'json': json,
                           '_codearts_credits_snapshot': lambda: snap})
@@ -1525,7 +1527,7 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_codearts', '_shanghai_today',
                           '_known_num', '_num', '_epoch_seconds', '_expiry_row',
-                          '_iso_epoch', '_trae_pack_name'},
+                          '_iso_epoch', '_trae_pack_name', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           'datetime': datetime, 'time': time, 'os': __import__('os'),
                           'json': json,
@@ -1547,6 +1549,93 @@ class GatewayTests(unittest.TestCase):
         self.assertIsNone(out['accounts'][0]['remain'])
         self.assertEqual(out['expiring'], [])
 
+    def test_codearts_workbuddy_status_reads_codearts_overview(self):
+        """WorkBuddy 后端：健康走 /health，账号/余额走 /codearts/overview（panel）。"""
+        import urllib.request
+        seen = {}
+
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def read(self): return b'{"ok": true}'
+
+        def fake_urlopen(req, timeout):
+            seen['health_url'] = req.full_url
+            return Resp()
+
+        def fake_engine(up, method, path, body=None, auth=None, timeout=None):
+            seen['engine'] = (method, path, auth)
+            return {"accounts": [{
+                "uid": "u1", "nickname": "acct", "disabled": False,
+                "token_remaining": "1h", "active_concurrent": 0,
+                "max_concurrent": 1,
+                "credits": {"remain": 100.0, "amount": 200.0,
+                            "expiring": 5.0, "end_date": "2026-12-27",
+                            "package": "体验版"},
+                "checkin": {"ok": True, "checked_at": time.strftime("%Y-%m-%d") + "T09:00:00+08:00"},
+            }]}
+
+        scope = isolated(ROOT / 'router.py',
+                         {'platform_status', 'normalize_codearts', '_shanghai_today',
+                          '_known_num', '_num', '_epoch_seconds', '_expiry_row',
+                          '_iso_epoch', '_trae_pack_name', '_codearts_workbuddy'},
+                         {'urllib': __import__('urllib.request'),
+                          'datetime': datetime, 'time': time, 'os': __import__('os'),
+                          'json': json,
+                          '_codearts_credits_snapshot': lambda: None,
+                          'CONFIG': {'upstreams': []},
+                          '_inflight': {}, 'NORMALIZERS': {},
+                          'normalize_buddy': lambda a: a,
+                          '_urlopen': fake_urlopen,
+                          'engine_request': fake_engine})
+        scope['NORMALIZERS']['codearts'] = scope['normalize_codearts']
+        up = {'name': 'codearts', 'base_url': 'http://127.0.0.1:8788',
+              'codearts_backend': 'workbuddy'}
+        out = scope['platform_status'](up)
+        self.assertTrue(out['health'])
+        self.assertTrue(seen['health_url'].endswith('/health'))
+        self.assertNotIn('/healthz', seen['health_url'])
+        self.assertEqual(seen['engine'], ('GET', '/codearts/overview', 'panel'))
+        self.assertEqual(out['codearts_backend'], 'workbuddy')
+        self.assertEqual(out['accounts'][0]['remain'], 100.0)
+        self.assertEqual(out['accounts'][0]['size'], 200.0)
+        self.assertEqual(out['accounts'][0]['credits_end_date'], '2026-12-27')
+        self.assertTrue(out['accounts'][0]['checked_in'])
+        self.assertEqual(out['expiry_state'], 'known')
+        self.assertEqual(out['expiring'][0]['remain'], 5.0)
+
+    def test_codearts_workbuddy_stop_refuses_to_kill_shared_engine(self):
+        scope = isolated(ROOT / 'router.py',
+                         {'_stop_platform_locked', '_codearts_workbuddy'})
+        out = scope['_stop_platform_locked']({
+            'name': 'codearts', 'base_url': 'http://127.0.0.1:8788',
+            'codearts_backend': 'workbuddy',
+        }, allow_external=True)
+        self.assertFalse(out['ok'])
+        self.assertIn('WorkBuddy', out['error'])
+
+    def test_upstream_fixed_headers_are_merged(self):
+        scope = isolated(ROOT / 'router.py', {'_upstream_headers'})
+        headers = scope['_upstream_headers']({
+            'api_key': 'synthetic-key',
+            'headers': {'X-Realm': 'codearts'},
+        })
+        self.assertEqual(headers['Authorization'], 'Bearer synthetic-key')
+        self.assertEqual(headers['X-Realm'], 'codearts')
+        self.assertEqual(headers['Content-Type'], 'application/json')
+
+    def test_codearts_workbuddy_checkin_spec_uses_panel_route(self):
+        scope = isolated(ROOT / 'router.py', {'_checkin_spec', '_codearts_workbuddy'},
+                         {'CHECKIN_PATHS': constant(ROOT / 'router.py', 'CHECKIN_PATHS')})
+        self.assertEqual(scope['_checkin_spec'](
+            'codearts', {'name': 'codearts', 'codearts_backend': 'workbuddy'}),
+            ('/codearts/accounts/checkin', 'panel'))
+        self.assertEqual(scope['_checkin_spec'](
+            'codearts', {'name': 'codearts'}),
+            ('/admin/api/checkin', 'bearer'))
+        self.assertEqual(scope['_checkin_spec']('qoder', {'name': 'qoder'}),
+                         ('/accounts/checkin', 'panel'))
+
     def test_codearts_upstream_health_probes_healthz(self):
         import urllib.request
         seen = {}
@@ -1560,7 +1649,7 @@ class GatewayTests(unittest.TestCase):
             seen['url'] = req.full_url
             return Resp()
 
-        scope = isolated(ROOT / 'router.py', {'_upstream_health'},
+        scope = isolated(ROOT / 'router.py', {'_upstream_health', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           '_urlopen': fake_urlopen})
         self.assertTrue(scope['_upstream_health'](
@@ -1736,7 +1825,7 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_trae', '_known_num',
                           '_epoch_seconds', '_expiry_row', '_trae_pack_name',
-                          '_trae_consumed_amount'},
+                          '_trae_consumed_amount', '_codearts_workbuddy'},
                          {'urllib': __import__('urllib.request'),
                           'time': time,
                           'CONFIG': {'upstreams': [{'name': 'trae',
@@ -1923,7 +2012,8 @@ class GatewayTests(unittest.TestCase):
             def wait(self, timeout=None): return None
         proc = Proc()
         managed = {"p": proc}
-        scope = isolated(ROOT / "router.py", {"_stop_platform", "_stop_platform_locked", "_command_matches_engine"}, {
+        scope = isolated(ROOT / "router.py", {"_stop_platform", "_stop_platform_locked",
+                                             "_command_matches_engine", "_codearts_workbuddy"}, {
             "_proc_lock": threading.Lock(), "_managed_procs": managed,
             "_platform_op_lock": lambda name: threading.Lock(),
             "_kill_tree": lambda pid: None,
@@ -1937,7 +2027,8 @@ class GatewayTests(unittest.TestCase):
     def test_stop_external_verifies_process_identity(self):
         killed = []
         pids = [4321, 4321, None]
-        scope = isolated(ROOT / "router.py", {"_stop_platform", "_stop_platform_locked", "_command_matches_engine"}, {
+        scope = isolated(ROOT / "router.py", {"_stop_platform", "_stop_platform_locked",
+                                             "_command_matches_engine", "_codearts_workbuddy"}, {
             "_proc_lock": threading.Lock(), "_managed_procs": {},
             "urlsplit": __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit,
             "os": __import__("os"), "time": time, "log": lambda *_: None,
@@ -2948,6 +3039,38 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(outcomes, ['no_healthy_account', 'ok'])   # 用错误分类而非裸状态码
         self.assertTrue(all(r['total'] == 0 for r in body['rows']))  # token 未知不造假
 
+    def test_codearts_workbuddy_usage_reads_credit_rows(self):
+        """WorkBuddy 后端：/usage/recent?realm=codearts，同时带面板和 Bearer。"""
+        from unittest.mock import Mock
+        handler = object.__new__(self.ns["Handler"])
+        handler.path = '/api/usage?limit=10'
+        handler._send_json = Mock()
+
+        def fake(up, method, path_, body=None, auth=None, timeout=None):
+            self.assertEqual(path_, '/usage/recent?realm=codearts&limit=10')
+            self.assertEqual(auth, 'both')
+            return {'rows': [{
+                'at': time.time(), 'model': 'deepseek-v4.1-flash-1017',
+                'account': 'u1', 'outcome': 'completed', 'stream': False,
+                'prompt_tokens': 20, 'completion_tokens': 30,
+                'total_tokens': 50, 'credit': 0.25,
+            }]}
+
+        self.ns.update(active_upstreams=lambda: [
+                           {'name': 'codearts', 'base_url': 'http://127.0.0.1:8788',
+                            'codearts_backend': 'workbuddy'}],
+                       engine_request=fake,
+                       _read_codearts_usage=lambda limit=1000: [],
+                       _num=lambda n: float(n or 0),
+                       _known_num=lambda n: (float(n) if isinstance(n, (int, float))
+                                             and not isinstance(n, bool) else None))
+        handler._api_usage()
+        body = handler._send_json.call_args.args[1]
+        self.assertEqual(body['returned'], 1)
+        self.assertEqual(body['coverage']['codearts']['all'], {'ok': True, 'rows': 1})
+        self.assertEqual(body['rows'][0]['credit'], 0.25)
+        self.assertEqual(body['rows'][0]['total'], 50)
+
     def test_codearts_keepalive_interval_and_call(self):
         """codearts 保活：间隔解析 + 调用形状 + 停用/失败分支。
 
@@ -2958,7 +3081,7 @@ class GatewayTests(unittest.TestCase):
         from unittest.mock import Mock
 
         scope = isolated(ROOT / 'router.py',
-                         {'_codearts_keepalive_cfg', '_codearts_keepalive_once'},
+                         {'_codearts_keepalive_cfg', '_codearts_keepalive_once', '_codearts_workbuddy'},
                          {'CONFIG': {}, 'CODECARTS_KEEPALIVE_MINUTES': 30})
         cfg = scope['_codearts_keepalive_cfg']
 

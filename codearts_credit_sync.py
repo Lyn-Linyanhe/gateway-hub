@@ -23,6 +23,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(HERE, "config.json")
 WB_DIR = os.path.join(os.path.dirname(HERE), "workbuddy2api-hub")
 CREDITS_FILE = os.path.join(HERE, "codearts_credits.json")
 #: 余额历史：每次同步追加一条（值不变则跳过）。未来用来「余额差 ÷ 同期 token」
@@ -132,8 +133,27 @@ def _write_atomic(path, data):
     os.replace(tmp, path)
 
 
+def _workbuddy_backend():
+    """网关的 codearts 是否已切到 WorkBuddy 原生出口。"""
+    try:
+        with open(CONFIG_FILE, encoding="utf-8") as handle:
+            config = json.load(handle)
+        for upstream in config.get("upstreams") or []:
+            if upstream.get("name") == "codearts":
+                return str(upstream.get("codearts_backend") or "").lower() == "workbuddy"
+    except Exception:
+        pass
+    return False
+
+
 def main():
     check_only = "--check" in sys.argv
+    if _workbuddy_backend():
+        # 同一个华为云 refresh_token 只能被一个客户端使用；旧脚本再去刷新
+        # codearts2api/auths 会让 WorkBuddy 手里的 token 立即失效。
+        print("CodeArts 已切到 WorkBuddy 原生出口：余额由 /codearts/overview 提供，"
+              "跳过旧 codearts2api 凭证同步。")
+        return 0
     if not os.path.isdir(WB_DIR):
         print("找不到 workbuddy2api-hub：%s" % WB_DIR)
         return 1

@@ -19,7 +19,8 @@ gateway-hub 依赖 5 个上游引擎。这些引擎由第三方维护，但我�
 | trae2api-hub | 1.7.2 | （见下） | 已 rebase；上游吸收了部分同类修复，我们的更细 |
 | qoder2api-hub | 1.10.4 | `qoder2api-hub.patch` | 已 rebase，零冲突 |
 | Buddy2api | 2.2.25 | `Buddy2api.patch` | 已 rebase，零冲突 |
-| codearts2api | v1.0.3 | 无 | 无源码、无补丁 |
+| codearts2api | v1.0.3 | 无 | **已停用（2026-11-29）**：CodeArts 改走 WorkBuddy 原生出口；目录仅保留回滚，不再更新/启动 |
+| WorkBuddy 原生 CodeArts | 随 workbuddy2api-hub | `wb_codearts.py` | `codearts_backend=workbuddy`；聊天/状态/用量/签到/余额均由 8788 提供 |
 
 ## 各补丁做了什么
 

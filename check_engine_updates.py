@@ -95,16 +95,8 @@ SPECS = [
         "update": "引擎内 self_update（工作区脏时会拒绝，这是保护）",
         "patch_note": "qwenwork provider 工具调用支持（chat.py +253/-115）+ store/token/database",
     },
-    {
-        "name": "codearts2api",
-        "dir": BASE / "codearts2api",
-        "repo": "fkfbnv/codearts2api-hardened",
-        "kind": "changelog",
-        "file": "CHANGELOG.md",
-        "pattern": r"^##\s*(v[\d.]+)",
-        "update": "下载 codearts2api-windows.zip → 覆盖 bin/ + scripts/（保留 config/auths/data）",
-        "patch_note": "",
-    },
+    # codearts2api 已于 2026-11-29 停用：CodeArts 改走 WorkBuddy 原生出口。
+    # 旧目录仅保留作回滚，不再检查/更新，避免误启动后抢 refresh_token。
     {
         "name": "qwenwork2api",
         "dir": BASE / "qwenwork2api",

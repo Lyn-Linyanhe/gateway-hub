@@ -206,6 +206,8 @@ WorkBuddy/Qoder/小浣熊共用同模型「Σ实扣 ÷ Σtoken」的加权算法
 | `api_key` | 网关入口 Key；留空时启动生成，勿使用公开占位值 |
 | `upstreams[]` | 引擎 `name`、`base_url`、`api_key`、`panel_password`、可选 `repo` 和 `launch` |
 | `upstreams[].base_url` | 仅支持回环地址 `127.0.0.1`、`localhost`、`::1`；回环请求禁代理及重定向 |
+| `upstreams[].headers` | 可选固定请求头；CodeArts 切 WorkBuddy 时必须带 `{"X-Realm":"codearts"}` |
+| `upstreams[].codearts_backend` | 仅 `codearts` 使用；`workbuddy` = 走 WorkBuddy 原生 CodeArts 出口，缺省 = 旧 codearts2api |
 | `upstreams[].launch` | 可选启动命令、工作目录、等待超时及环境变量；不保存账号凭据 |
 | `disabled_platforms` | 停用平台数组，如 `["qoder"]`；设置页维护 |
 | `hidden_models` | 隐藏模型的 `平台/模型` 全名 |
@@ -217,6 +219,19 @@ WorkBuddy/Qoder/小浣熊共用同模型「Σ实扣 ÷ Σtoken」的加权算法
 | `auto_multipliers` | 历史兼容字段，不再自动标定价格 |
 | `model_caps` | 已验证能力补充，例如 `{"qwenwork/qwen4-max":{"vision":true}}` |
 | `qwenwork_reset_at` | 可选千问企业配额重置日期；由用户提供，不代表官方接口返回 |
+
+> CodeArts 切到 WorkBuddy 原生出口时，`codearts` 上游的 `base_url`/`api_key`/`panel_password` 指向 WorkBuddy，并设置 `codearts_backend=workbuddy`、`headers={"X-Realm":"codearts"}`。**同一个 CodeArts 账号的 refresh_token 只能由一个客户端持有**：切换后不要再启动 codearts2api，也不要再运行 `codearts_credit_sync.py` 去刷新旧 auths，否则会把 WorkBuddy 的 token 顶掉。旧引擎保留仅作回滚，回滚时恢复 `config.json` 并重新登录。
+
+### CodeArts 迁移/升级冒烟测试
+
+WorkBuddy 升级或 Gateway 重启后跑一次：
+
+```bash
+python -I -B codearts_smoke_test.py
+python -I -B codearts_smoke_test.py --no-chat   # 不消耗积分
+```
+
+脚本检查 WorkBuddy 健康、CodeArts 账号池、gateway 模型目录、一次真实 CodeArts 聊天和 `/api/status`；失败会返回非 0。它只访问本机回环，不打印 Key/密码/完整 token。
 
 ## 常用接口
 

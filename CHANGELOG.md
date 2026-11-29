@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### CodeArts 切到 WorkBuddy 原生出口
+
+- `codearts` 上游支持 `codearts_backend=workbuddy`、固定 `headers`；聊天/Responses/Messages 自动带 `X-Realm: codearts`，不再依赖 codearts2api 的 7866 端口。
+- 账号状态改读 WorkBuddy `/codearts/overview`：逐账号返回余额、套餐、到期日、token 剩余与签到状态；余额快照不再是唯一来源。
+- 用量页与额度预估改读 `/usage/recent?realm=codearts`：行里带 token 和逐请求 `credit`，CodeArts 首次可以算出实测“分/Mtok”；`/usage/recent` 同时需要面板会话与 API Key，新增 `engine_request(auth="both")`。
+- 签到改走 `/codearts/accounts/checkin`（panel）；保活改走 `/codearts/keepalive`；旧 `codearts_credit_sync.py` 在 WorkBuddy 后端下自动跳过，避免与 WorkBuddy 争用同一个 refresh_token。
+- `codearts` 平台不再由网关按 8788 端口猜测停止进程：共用 WorkBuddy 引擎时直接拒绝，避免误杀；启动日志会提示 codearts 与 workbuddy 的地址/Key/面板密码漂移。
+- 旧 `codearts2api` 的启动配置、更新检查和文档入口已移除，server/credit/apply exe 已改名为 `.disabled-20261129`，只保留 `-login.exe` 供必要时重新 OAuth；目录/auths 仅保留回滚。
+- 保留旧 codearts2api 为回滚路径；同一批 auths 不能同时给两边续期（refresh_token 单次使用）。
+- 新增 `codearts_smoke_test.py`：WorkBuddy 升级/网关重启后检查健康、账号池、模型目录、真实聊天与平台状态；`--no-chat` 可只做无消耗检查。
+
 ### 多用户 API Key
 
 - 新增用户 Key（`sk-gw-...`）：管理员 Key 仍是 `config.json` 的 `api_key`，用户 Key 只能调用 `/v1/*`，访问 `/api/*` 返回 403。

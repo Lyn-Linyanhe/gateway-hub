@@ -340,7 +340,7 @@ a,.nav.active,.pill.indigo{color:var(--accent-text)}
         <a class="row" data-engine-link="qwenwork" href="http://127.0.0.1:8792/" target="_blank" rel="noopener">↗ Buddy2api (QwenWork)</a>
         <a class="row" data-engine-link="raccoon" href="http://127.0.0.1:7867/panel/" target="_blank" rel="noopener">↗ 小浣熊 引擎面板</a>
         <a class="row" data-engine-link="trae" href="http://127.0.0.1:8791/" target="_blank" rel="noopener">↗ Trae 引擎看板</a>
-        <a class="row" data-engine-link="codearts" href="http://127.0.0.1:7866/" target="_blank" rel="noopener">↗ 码道 CodeArts 面板</a>
+        <a class="row" data-engine-link="codearts" href="http://127.0.0.1:8788/" target="_blank" rel="noopener">↗ 码道 CodeArts（WorkBuddy 出口）</a>
     <div class="status" id="foot-status"><span class="dot g"></span>网关运行中 · 端口 8787</div>
   </div>
 </aside>
@@ -2305,7 +2305,7 @@ function renderPlatforms(platforms){
         <span style="flex:1"></span>
         <span class="sub-cell">${full.length} 账号 · 国内 ${pcn} / 国际 ${pintl}${filtersActive?` · 匹配 ${accs.length}`:''} · ${allUnknown?'余额未知':fmt(rem)+' 分'} · 已知 ${balance.known}/${balance.total} 启用账号</span>
         ${platformDataNote?`<span class="status-line" role="status">${esc(platformDataNote)}</span>`:p.observed_at?`<span class="sub-cell">余额快照时间 ${esc(p.observed_at)} · ${p.data_state||'状态未知'}/${p.balance_state||'余额未知'}</span>`:''}
-        ${p.name==='codearts'
+        ${p.name==='codearts' && p.codearts_backend!=='workbuddy'
           ? `<button class="btn mini" data-credits-sync="codearts" ${p.health?'':'disabled'} title="重新向上游查询积分余额（网关每 30 分钟也会自动刷新）">同步余额</button>`
           : ''}
         ${p.name==='qwenwork'

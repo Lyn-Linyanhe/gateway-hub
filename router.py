@@ -1057,11 +1057,28 @@ def _raccoon_session_key(req):
     return ""
 
 
+def _codearts_workbuddy(up):
+    """codearts 平台是否使用 WorkBuddy 原生 CodeArts 出口。
+
+    ``codearts_backend=workbuddy`` 是显式开关：没有这个字段时保持旧的
+    codearts2api 路径，方便随时切回和跑历史回归。
+    """
+    return (isinstance(up, dict)
+            and str(up.get("codearts_backend") or "").strip().lower() == "workbuddy")
+
+
 def _upstream_headers(up, extra=None):
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     key = (up.get("api_key") or "").strip()
     if key:
         headers["Authorization"] = "Bearer " + key
+    # 每个上游的固定附加头（codearts→WorkBuddy 需要 X-Realm: codearts）。
+    # 放这里而不是在 chat 热路径里硬编码，模型目录和所有 /v1/* 转发都能一致带上。
+    fixed = up.get("headers")
+    if isinstance(fixed, dict):
+        for name, value in fixed.items():
+            if isinstance(name, str) and name and isinstance(value, str):
+                headers[name] = value
     if extra:
         headers.update(extra)
     return headers
@@ -1207,7 +1224,7 @@ def _automation_checkin(name):
         return {"ok": False, "error": "平台未配置"}
     if name == "qwenwork":
         return {"ok": True, "skipped": True, "msg": "每日积分由上游自动发放"}
-    path, auth_kind = CHECKIN_PATHS.get(name, (None, None))
+    path, auth_kind = _checkin_spec(name, up)
     if not path:
         return {"ok": False, "error": "没有签到接口"}
     try:
@@ -1600,8 +1617,12 @@ def _codearts_keepalive_once():
     if not platform_enabled("codearts"):
         return {"ok": True, "skipped": True, "msg": "codearts 已停用"}
     try:
-        result = engine_request(up, "POST", "/admin/api/keepalive", {},
-                                auth="bearer", timeout=120)
+        if _codearts_workbuddy(up):
+            result = engine_request(up, "POST", "/codearts/keepalive", {},
+                                    auth="panel", timeout=120)
+        else:
+            result = engine_request(up, "POST", "/admin/api/keepalive", {},
+                                    auth="bearer", timeout=120)
     except Exception as exc:
         return {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
     if isinstance(result, dict) and result.get("ok") is False:
@@ -1633,7 +1654,12 @@ def _parse_token_remaining(text):
 def _codearts_token_remaining(up):
     """读引擎 overview 里的 token 剩余分钟数；读不到返回 None。"""
     try:
-        data = engine_request(up, "GET", "/admin/api/overview", auth="bearer", timeout=15)
+        if _codearts_workbuddy(up):
+            data = engine_request(up, "GET", "/codearts/overview",
+                                  auth="panel", timeout=15)
+        else:
+            data = engine_request(up, "GET", "/admin/api/overview",
+                                  auth="bearer", timeout=15)
     except Exception:
         return None
     accounts = (data.get("accounts") if isinstance(data, dict) else None) or []
@@ -1694,6 +1720,14 @@ def _codearts_credits_sync_cfg():
 
 def _codearts_credits_sync_once():
     """跑同步脚本（子进程隔离：WB 模块不导入网关进程）。"""
+    up = _upstream_by_name("codearts")
+    if _codearts_workbuddy(up):
+        # WorkBuddy overview 已逐账号返回余额，且它自己会续期 token。
+        # 再让旧同步脚本拿 codearts2api/auths 去刷新同一批账号，会制造
+        # 两份 refresh_token 竞争；这里直接跳过，余额仍由 /codearts/overview 提供。
+        return {"ok": True, "skipped": True,
+                "msg": "WorkBuddy 出口的余额由 /codearts/overview 直接提供，无需浏览器同步",
+                "snapshot": _codearts_credits_snapshot()}
     script = os.path.join(HERE, "codearts_credit_sync.py")
     if not os.path.isfile(script):
         return {"ok": False, "error": "缺少 codearts_credit_sync.py"}
@@ -1803,8 +1837,11 @@ def _launch_spec(up):
 def _upstream_health(up, timeout=3):
     """轻量健康检查（只读 /health），用于进程启动确认和设置页状态。"""
     try:
-        # xhx2api（raccoon）/ codearts2api（codearts）用 /healthz；其它 hub 系引擎用 /health。
-        health_path = "/healthz" if up.get("name") in ("raccoon", "codearts") else "/health"
+        # xhx2api（raccoon）和旧 codearts2api 用 /healthz；WorkBuddy 原生
+        # CodeArts 出口复用 WorkBuddy 的 /health（JSON {"ok": true}）。
+        health_path = ("/health" if _codearts_workbuddy(up)
+                       else "/healthz" if up.get("name") in ("raccoon", "codearts")
+                       else "/health")
         req = urllib.request.Request(up["base_url"].rstrip("/") + health_path)
         with _urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace").strip()
@@ -2033,6 +2070,11 @@ def _stop_platform_locked(up, allow_external=False):
     路径片段后才停止，避免误杀端口上的其它程序。
     """
     name = up["name"]
+    if _codearts_workbuddy(up):
+        # codearts 和 workbuddy 共用 8788；按端口/身份猜测进程有误杀
+        # WorkBuddy 的风险。进程只允许从 WorkBuddy 平台管理。
+        return {"ok": False, "stopped": False, "managed": False,
+                "error": "CodeArts 使用 WorkBuddy 引擎；请从 WorkBuddy 平台开关管理进程"}
     with _proc_lock:
         proc = _managed_procs.get(name)
         if proc is not None and proc.poll() is not None:
@@ -2901,11 +2943,16 @@ def engine_request(up, method, path, body=None, auth="auto", timeout=15):
     if kind == "auto":
         kind = "none" if up.get("admin_kind") == "open" else "panel"
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    fixed = up.get("headers")
+    if isinstance(fixed, dict):
+        for name, value in fixed.items():
+            if isinstance(name, str) and name and isinstance(value, str):
+                headers[name] = value
     payload = json.dumps(body).encode("utf-8") if body is not None else None
     for attempt in (1, 2):
-        if kind == "panel":
+        if kind in ("panel", "both"):
             headers["X-Panel-Token"] = _panel_token(up, force=(attempt == 2))
-        elif kind == "bearer":
+        if kind in ("bearer", "both"):
             key = (up.get("api_key") or "").strip()
             if key:
                 headers["Authorization"] = "Bearer " + key
@@ -2920,7 +2967,7 @@ def engine_request(up, method, path, body=None, auth="auto", timeout=15):
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             _http_error_detail(exc, 64 * 1024)  # consume once; callers may include the cached detail
-            if exc.code in (401, 403) and kind == "panel" and attempt == 1:
+            if exc.code in (401, 403) and kind in ("panel", "both") and attempt == 1:
                 continue  # 会话失效，强刷重登
             raise
     raise RuntimeError("unreachable")
@@ -3235,11 +3282,35 @@ def normalize_codearts(a):
     ck = a.get("checkin") if isinstance(a.get("checkin"), dict) else {}
     checked_at = str(ck.get("checked_at") or "")[:10]
     cool_until = _iso_epoch(a.get("cool_until")) if a.get("cooling") else None
+    # WorkBuddy 原生出口的账号行自带逐账号 credits；旧 codearts2api 没有，
+    # 只能退回浏览器同步的整平台快照。两种形状都保留，其他平台调用不受影响。
+    credits = a.get("credits") if isinstance(a.get("credits"), dict) else {}
+    account_remain = _known_num(credits.get("remain"))
+    account_size = _known_num(credits.get("amount"))
+    account_expiring = _known_num(credits.get("expiring"))
+    account_end = str(credits.get("end_date") or "").strip() or None
     snap = _codearts_credits_snapshot()
-    remain = snap["remain"] if snap else None
-    size = (snap["size"] if snap and snap.get("size") else None)
+    if account_remain is not None:
+        remain, size = account_remain, account_size
+        credits_synced_at = None
+        credits_stale = False
+        credits_expiring = account_expiring
+        credits_end_date = account_end
+    else:
+        remain = snap["remain"] if snap else None
+        size = (snap["size"] if snap and snap.get("size") else None)
+        credits_synced_at = snap["synced_at"] if snap else None
+        credits_stale = snap["stale"] if snap else None
+        credits_expiring = snap["expiring"] if snap else None
+        credits_end_date = snap["end_date"] if snap else None
     sub = "码道 · token " + str(a.get("token_remaining") or "?")
-    if snap:
+    if account_remain is not None:
+        package = str(credits.get("package") or "").strip()
+        if package:
+            sub += " · " + package
+        if account_end:
+            sub += " · 到期 " + account_end
+    elif snap:
         bits = []
         if snap.get("synced_at"):
             bits.append("余额同步于 " + time.strftime("%m-%d %H:%M",
@@ -3268,11 +3339,11 @@ def normalize_codearts(a):
         "cooldown_until": cool_until or None,
         "cooldown_kind": a.get("cool_kind") or None,
         "last_error": (str(a.get("reason") or a.get("last_error") or "").strip()[:200] or None),
-        # 积分快照的元信息：让前端能标注「数据陈旧」与到期日
-        "credits_synced_at": snap["synced_at"] if snap else None,
-        "credits_stale": snap["stale"] if snap else None,
-        "credits_expiring": snap["expiring"] if snap else None,
-        "credits_end_date": snap["end_date"] if snap else None,
+        # 积分来源的元信息：让前端能标注「数据陈旧」与到期日
+        "credits_synced_at": credits_synced_at,
+        "credits_stale": credits_stale,
+        "credits_expiring": credits_expiring,
+        "credits_end_date": credits_end_date,
     }
 
 
@@ -3566,16 +3637,23 @@ def platform_status(up):
                       "qoder": "credits.expires_at",
                       "raccoon": "points audit",
                       "trae": "entitlement packs",
-                      "codearts": "browser credits snapshot（浏览器同步）",
+                      "codearts": ("WorkBuddy CodeArts overview credits"
+                                   if _codearts_workbuddy(up)
+                                   else "browser credits snapshot（浏览器同步）"),
                       "qwenwork": "qwenwork_reset_at configuration"}
     out = {"name": name, "base_url": up["base_url"], "health": False, "accounts": [],
            "inflight": _inflight.get(name, 0), "error": "",
            "observed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
            "data_state": "unknown", "balance_state": "unknown",
            "expiry_state": "unknown", "expiry_source": expiry_sources.get(name, "")}
+    if name == "codearts":
+        out["codearts_backend"] = "workbuddy" if _codearts_workbuddy(up) else "codearts2api"
     try:
-        # hub 系引擎是 /health；xhx2api 与 codearts2api 用 /healthz（同样是 JSON status=ok）。
-        health_path = "/healthz" if name in ("raccoon", "codearts") else "/health"
+        # hub 系引擎是 /health；xhx2api 与旧 codearts2api 用 /healthz。
+        # WorkBuddy CodeArts 出口沿用 WorkBuddy 的 /health。
+        health_path = ("/health" if _codearts_workbuddy(up)
+                       else "/healthz" if name in ("raccoon", "codearts")
+                       else "/health")
         req = urllib.request.Request(up["base_url"].rstrip("/") + health_path)
         with _urlopen(req, timeout=5) as resp:
             raw = resp.read().decode("utf-8", "replace").strip()
@@ -3641,11 +3719,19 @@ def platform_status(up):
                 if isinstance(a, dict) and by_uid:
                     a["_audit"] = by_uid.get(str(a.get("uid") or ""))
         elif name == "codearts":
-            # codearts2api 的账号清单在 /admin/api/overview（Bearer = 引擎 api_key）。
-            # 引擎不查积分余额（credits 恒 0），所以这里只取账号状态；临期行为空。
-            data = engine_request(up, "GET", "/admin/api/overview", auth="bearer")
-            items = data.get("accounts") if isinstance(data, dict) else data
-            items = items or []
+            if _codearts_workbuddy(up):
+                # WorkBuddy 原生出口：/codearts/overview 是面板接口，账号行自带
+                # credits（remain/amount/expiring/end_date），不需要浏览器快照。
+                data = engine_request(up, "GET", "/codearts/overview",
+                                      auth="panel", timeout=20)
+                items = data.get("accounts") if isinstance(data, dict) else data
+                items = items or []
+            else:
+                # codearts2api 的账号清单在 /admin/api/overview（Bearer = 引擎 api_key）。
+                # 引擎不查积分余额（credits 恒 0），所以这里只取账号状态。
+                data = engine_request(up, "GET", "/admin/api/overview", auth="bearer")
+                items = data.get("accounts") if isinstance(data, dict) else data
+                items = items or []
         else:
             # hub 系 /accounts 默认只返回当前区域视图，realm=all 才是全池
             data = engine_request(up, "GET", "/accounts?realm=all")
@@ -3861,20 +3947,38 @@ def platform_status(up):
                         pack.get("display_desc") or _trae_pack_name(base) or "权益包",
                         remain, ts))
         elif name == "codearts":
-            # 积分到期来自浏览器快照：end_date 是整体到期日，expiring 是临期额度。
+            # 旧 codearts2api 的到期信息来自浏览器快照；WorkBuddy 原生出口的
+            # 每个账号自带 credits.expiring/end_date，直接逐账号展示。
             # 只有 expiring > 0 才进「积分到期」表——把「临期 0」渲染成一行是噪音。
-            snap = _codearts_credits_snapshot()
-            if snap and snap.get("expiring"):
-                try:
-                    end_ts = time.mktime(time.strptime(str(snap.get("end_date")),
-                                                       "%Y-%m-%d"))
-                except (TypeError, ValueError):
-                    end_ts = None
-                if end_ts:
-                    acct = next((a.get("nickname") or a.get("name") for a in items
-                                 if isinstance(a, dict)), "codearts")
+            if _codearts_workbuddy(up):
+                for a in items:
+                    if not isinstance(a, dict):
+                        continue
+                    c = a.get("credits") if isinstance(a.get("credits"), dict) else {}
+                    amount = _known_num(c.get("expiring"))
+                    end_date = str(c.get("end_date") or "").strip()
+                    if amount is None or amount <= 0 or not end_date:
+                        continue
+                    try:
+                        end_ts = time.mktime(time.strptime(end_date, "%Y-%m-%d"))
+                    except (TypeError, ValueError):
+                        continue
                     expiring.append(_expiry_row(
-                        acct, "码道积分（即将到期）", snap["expiring"], end_ts))
+                        a.get("nickname") or a.get("name") or "codearts",
+                        "码道积分（即将到期）", amount, end_ts))
+            else:
+                snap = _codearts_credits_snapshot()
+                if snap and snap.get("expiring"):
+                    try:
+                        end_ts = time.mktime(time.strptime(str(snap.get("end_date")),
+                                                           "%Y-%m-%d"))
+                    except (TypeError, ValueError):
+                        end_ts = None
+                    if end_ts:
+                        acct = next((a.get("nickname") or a.get("name") for a in items
+                                     if isinstance(a, dict)), "codearts")
+                        expiring.append(_expiry_row(
+                            acct, "码道积分（即将到期）", snap["expiring"], end_ts))
         elif name == "qwenwork":
             # 千问办公企业配额按月重置（客户端显示「配额下次重置时间」），
             # 上游 resources 不透出 valid_to，日期由 config qwenwork_reset_at 提供
@@ -3905,8 +4009,19 @@ def platform_status(up):
             if name == "qwenwork" and not str(CONFIG.get("qwenwork_reset_at") or "").strip():
                 out["expiry_state"] = "unsupported"
             elif name == "codearts":
-                # 有浏览器快照就知道到期日（end_date），即使当前没有临期额度。
-                out["expiry_state"] = "known" if _codearts_credits_snapshot() else "unknown"
+                if _codearts_workbuddy(up):
+                    # WorkBuddy overview 的账号行自带 end_date；全部缺失才 unknown。
+                    has_end = any(
+                        isinstance(a, dict)
+                        and isinstance(a.get("credits"), dict)
+                        and str(a["credits"].get("end_date") or "").strip()
+                        for a in items)
+                    out["expiry_state"] = "known" if has_end else "unknown"
+                else:
+                    # 有浏览器快照就知道到期日（end_date），即使当前没有临期额度。
+                    out["expiry_state"] = ("known"
+                                           if _codearts_credits_snapshot()
+                                           else "unknown")
             else:
                 out["expiry_state"] = "known" if expiring else "unknown"
     except Exception as exc:
@@ -4414,6 +4529,13 @@ def _estimate_rows(up):
             rows.extend((d.get("rows") if isinstance(d, dict) else d) or [])
         return rows
     if name == "codearts":
+        if _codearts_workbuddy(up):
+            # WorkBuddy 的用量行同时带 token 和累计积分差值 credit，可直接进入
+            # 单价估算。/usage/recent 既检查面板会话又检查 API Key，必须两者都发。
+            d = engine_request(
+                up, "GET", f"/usage/recent?realm=codearts&limit={limit}",
+                auth="both", timeout=30)
+            return (d.get("rows") if isinstance(d, dict) else d) or []
         # codearts2api 的用量端点是 /admin/api/recent（不是 /usage/recent）。
         # 该端点只给 body_bytes，没有 token 计数，所以这些行只能进「最近请求」
         # 展示，不能参与单价估算——total_tokens 保持 0 而不是猜。
@@ -5064,6 +5186,15 @@ CHECKIN_PATHS = {
     # qwenwork 没有签到动作：每日积分由上游自动发放（见 _api_checkin 特判）。
     # 不放进这里，避免把「令牌保活」当签到去调用（那条路 100% 超时/失败）。
 }
+
+
+def _checkin_spec(name, up=None):
+    """签到路径按 codearts 后端切换；没有 up 时用当前配置查。"""
+    if name == "codearts":
+        up = up if up is not None else _upstream_by_name(name)
+        if _codearts_workbuddy(up):
+            return "/codearts/accounts/checkin", "panel"
+    return CHECKIN_PATHS.get(name, (None, None))
 
 
 def _raccoon_checkin_result(result):
@@ -6153,7 +6284,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send_json(200, {"ok": True, "platform": name,
                                          "result": {"skipped": True,
                                                     "msg": "千问办公每日积分由上游自动发放，无需签到"}})
-        spec = CHECKIN_PATHS.get(name)
+        spec = _checkin_spec(name, up)
         if not spec:
             return self._deny(400, f"平台 `{name}` 没有可代执行的签到")
         path, kind = spec
@@ -6883,15 +7014,26 @@ class Handler(BaseHTTPRequestHandler):
                                         else (e.get("error_kind") or f"http {status}")),
                         })
                 elif name == "codearts":
-                    # codearts2api 没有 /usage/recent；/admin/api/recent 是内存里
-                    # 最近 100 条（重启清空），字段比 hub 系少：没有 token 计数。
-                    data = engine_request(up, "GET", f"/admin/api/recent?limit={limit}",
-                                          auth="bearer", timeout=30)
-                    events = (data.get("items") if isinstance(data, dict) else data) or []
-                    items = _codearts_usage_rows(events)
-                    # 引擎只给 body_bytes，token 计数来自网关转发时抄下的账本；
-                    # 未配对的账本行补成独立行，引擎重启不会丢历史。
-                    items = _merge_codearts_usage(items, _read_codearts_usage(limit))
+                    if _codearts_workbuddy(up):
+                        # WorkBuddy 原生出口：行里已有 token、credit、账号和耗时。
+                        data = engine_request(
+                            up, "GET", f"/usage/recent?realm=codearts&limit={limit}",
+                            auth="both", timeout=30)
+                        items = ((data.get("rows") if isinstance(data, dict) else data)
+                                 or [])
+                        # 网关本地账本补历史（引擎重启会清空最近请求），
+                        # 本地行没有 credit，不影响估算。
+                        items = _merge_codearts_usage(items, _read_codearts_usage(limit))
+                    else:
+                        # codearts2api 没有 /usage/recent；/admin/api/recent 是内存里
+                        # 最近 100 条（重启清空），字段比 hub 系少：没有 token 计数。
+                        data = engine_request(up, "GET", f"/admin/api/recent?limit={limit}",
+                                              auth="bearer", timeout=30)
+                        events = (data.get("items") if isinstance(data, dict) else data) or []
+                        items = _codearts_usage_rows(events)
+                        # 引擎只给 body_bytes，token 计数来自网关转发时抄下的账本；
+                        # 未配对的账本行补成独立行，引擎重启不会丢历史。
+                        items = _merge_codearts_usage(items, _read_codearts_usage(limit))
                     realm_coverage["all"] = {"ok": True, "rows": len(items)}
                 else:
                     try:  # uid -> 昵称映射，让日志显示人名而不是一串 uuid；
@@ -7480,6 +7622,19 @@ class Server(ThreadingHTTPServer):
 VERSION = "1.13.0"
 
 
+def _warn_codearts_workbuddy_auth_drift():
+    """CodeArts 复用 WorkBuddy 的地址/Key/面板密码，启动时提醒配置漂移。"""
+    ca = _upstream_by_name("codearts")
+    wb = _upstream_by_name("workbuddy")
+    if not (_codearts_workbuddy(ca) and wb):
+        return
+    drift = [field for field in ("base_url", "api_key", "panel_password")
+             if (ca.get(field) or "") != (wb.get(field) or "")]
+    if drift:
+        log("codearts 与 workbuddy 的 %s 不一致；CodeArts 状态/用量/签到可能失败，"
+            "请同步 config.json" % ", ".join(drift))
+
+
 def main():
     global _SERVER
     # 内存优化：请求线程栈从默认 1-2MB 降到 512KB（处理器的调用深度很浅，
@@ -7492,6 +7647,7 @@ def main():
     names = ", ".join(u["name"] + ":" + u["base_url"] for u in CONFIG["upstreams"])
     log(f"gateway-hub v{VERSION} 启动 port={port} upstreams=[{names}]")
     log("API Key 已配置（请在本机 config.json 中查看）")
+    _warn_codearts_workbuddy_auth_drift()
     daily = _automation_daily_cfg()
     if daily["enabled"]:
         threading.Thread(target=_automation_daily_loop, daemon=True).start()
@@ -7505,11 +7661,14 @@ def main():
                          daemon=True).start()
         log("codearts 保活已启用：每 %.0f 分钟续期一次 token" % (keepalive / 60))
     credits_interval = _codearts_credits_sync_cfg()
-    if credits_interval:
+    if credits_interval and not _codearts_workbuddy(_upstream_by_name("codearts")):
         threading.Thread(target=_codearts_credits_loop, args=(credits_interval,),
                          daemon=True).start()
         log("codearts 积分同步已启用：每 %.0f 分钟刷新余额快照"
             % (credits_interval / 60))
+    elif _codearts_workbuddy(_upstream_by_name("codearts")):
+        log("codearts 余额由 WorkBuddy /codearts/overview 提供，"
+            "旧浏览器快照同步未启动")
     try:
         server = Server(("127.0.0.1", port), Handler)
     except OSError as exc:
