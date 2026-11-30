@@ -145,6 +145,16 @@ td.num,th.num{text-align:right}
 .bar>i.low{background:var(--orange)}
 .name-cell{font-weight:600}
 .sub-cell{font-size:11px;color:var(--dim2)}
+/* 账号表格：关键列固定宽度，避免各平台内容宽度不同导致列位左右跳动。
+   区域/积分/余量/并发/状态 五列在四个平台卡片之间必须对齐。 */
+table.acct th.col-realm,table.acct td.col-realm{width:92px;text-align:center}
+table.acct th.col-credit,table.acct td.col-credit{width:118px;text-align:right}
+table.acct th.col-bar,table.acct td.col-bar{width:172px}
+table.acct th.col-conc,table.acct td.col-conc{width:92px;text-align:center}
+table.acct th.col-state,table.acct td.col-state{width:78px;text-align:center}
+table.acct td.col-bar .bar{width:84px;min-width:84px}
+table.acct td.col-bar .pct{display:inline-block;min-width:46px;font-variant-numeric:tabular-nums}
+table.acct td.col-credit .num,table.acct td.col-bar{font-variant-numeric:tabular-nums}
 /* ── 额度预估：平台横排并排，列内模型纵向堆叠（大数字是主角）── */
 /* 平台数少（2-4 个）时一行铺开，跨平台可直接对比；窄屏自动折行。 */
 .est-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));
@@ -2240,24 +2250,27 @@ function renderPlatforms(platforms){
         :a.checked_in?'<span class="pill green">今日已签</span>'
         :(a.can_checkin?'<span class="pill orange">待签</span>':'<span class="pill gray">—</span>'));
       const st=!a.enabled?'<span class="pill red">停用</span>':'<span class="pill green">启用</span>';
-      // 并发：wb 引擎给逐账号在飞数 + 每账号上限（account_max_concurrent，0=不限）；
-      // qoder 团队闸门（引擎 account_views 附带）；千问办公只有全局 rate_limit 上限。
+      // 并发：统一成「在飞 / 上限」一种形状，缺信息用 — 占位，避免三种宽度混排。
+      // wb 引擎给逐账号在飞数 + 每账号上限（account_max_concurrent，0=不限）；
+      // qoder 团队闸门；千问办公只有全局 rate_limit 上限。
       const cq=(()=>{
         const lim=a.concurrency_limit, inf=a.inflight;
-        if(lim===null||lim===undefined)
-          return (inf===null||inf===undefined)
-            ? '<span class="pill gray" title="该引擎未暴露账号级并发">—</span>'
-            : `<span class="pill indigo" title="当前在飞请求数">在飞 ${inf}</span>`;
-        if(!lim) return '<span class="pill gray" title="未设置账号级并发上限（0 = 不限）">不限</span>';
-        const n=(inf===null||inf===undefined)?'—':inf;
-        return `<span class="pill ${(inf!=null&&inf>=lim)?'orange':'green'}" title="当前在飞 / 每账号并发上限">${n} / ${lim}</span>`;
+        const hasLim=(lim!==null&&lim!==undefined&&Number(lim)>0);
+        const hasInf=(inf!==null&&inf!==undefined);
+        if(!hasLim&&!hasInf)
+          return '<span class="pill gray" title="该引擎未暴露账号级并发">—</span>';
+        const n=hasInf?Number(inf):0;
+        if(!hasLim)
+          return `<span class="pill indigo" title="当前在飞请求数；该引擎未设置账号级上限">在飞 ${n}</span>`;
+        const full=hasInf&&n>=Number(lim);
+        return `<span class="pill ${full?'orange':'green'}" title="当前在飞 / 每账号并发上限">${hasInf?n:'—'} / ${lim}</span>`;
       })();
       const creditCell=unknown?'<span class="pill gray">以官方客户端为准</span>'
-        :(a.size===null?`<span class="num">${fmt(a.remain)}</span><div class="sub-cell">无固定配额，按上游实扣</div>`
+        :(a.size===null?`<span class="num">${fmt(a.remain)}</span><div class="sub-cell">无固定配额</div>`
         :`<span class="num">${fmt(a.remain)}</span><div class="sub-cell">/ ${fmt(a.size)}</div>`);
-      const barCell=unknown?'<span class="sub-cell">快照不可用（刷新令牌被官方客户端绑定）</span>'
+      const barCell=unknown?'<span class="sub-cell">快照不可用</span>'
         :(a.size===null?'<span class="pill green">'+fmt(a.remain)+'</span>'
-        :`<span class="bar"><i class="${pct<25?'low':''}" style="width:${pct}%"></i></span>${esc(a.pct||pct.toFixed(1)+'%')}`);
+        :`<span class="bar"><i class="${pct<25?'low':''}" style="width:${pct}%"></i></span><span class="pct">${esc(a.pct||pct.toFixed(1)+'%')}</span>`);
       const idw=a.identity_mismatch;
       const warn=idw?'<span class="pill orange">身份异常</span>':'';
       // 引擎侧的错误标记（normalize_wb 透传）：6004 配额耗尽带上游恢复墙钟，
@@ -2273,12 +2286,12 @@ function renderPlatforms(platforms){
         ||(a.account_status==='expired'?'凭证已过期，请重新登录':''),
         capNote, disabledNote].filter(Boolean).join('；');
       return `<tr><td class="num seq-cell">${no}</td><td class="name-cell">${esc(a.name)} ${warn}<div class="sub-cell">${esc(a.sub||'')}</div>${issue?`<div class="account-issue">${esc(issue)}</div>`:''}</td>
-        <td>${realmPill(a)}</td>
-        <td class="num">${creditCell}</td>
-        <td>${barCell}</td>
+        <td class="col-realm">${realmPill(a)}</td>
+        <td class="num col-credit">${creditCell}</td>
+        <td class="col-bar">${barCell}</td>
         <td>${ck}${a.streak?`<div class="sub-cell">连签 ${esc(a.streak)} 天</div>`:''}${(a.realm==='intl'&&punched)?(a.daily_chat_verified===true
           ?`<div class="sub-cell">打卡于 ${esc(String(a.last_daily_chat||'').slice(11,16))}${rewardName?' · '+esc(rewardName):''}</div>`
-          :`<div class="sub-cell" title="今天的积分发放记录里没有由本次打卡触发的发放">未匹配到发放记录</div>`):''}${(a.realm==='intl'&&!punched&&a.daily_chat_error)?`<div class="sub-cell" title="${esc(a.daily_chat_error)}">${esc(String(a.daily_chat_error).slice(0,46))}${String(a.daily_chat_error).length>46?'…':''}</div>`:''}</td><td>${cq}</td><td>${st}</td></tr>`;
+          :`<div class="sub-cell" title="今天的积分发放记录里没有由本次打卡触发的发放">未匹配到发放记录</div>`):''}${(a.realm==='intl'&&!punched&&a.daily_chat_error)?`<div class="sub-cell" title="${esc(a.daily_chat_error)}">${esc(String(a.daily_chat_error).slice(0,46))}${String(a.daily_chat_error).length>46?'…':''}</div>`:''}</td><td class="col-conc">${cq}</td><td class="col-state">${st}</td></tr>`;
     };
     // 多区域时插分组标题行；序号跨组连续（平台内 1..N），不按组重排。
     const rows=groups.map(g=>{
@@ -2312,7 +2325,7 @@ function renderPlatforms(platforms){
           ? '<span class="pill gray" title="千问办公每日积分由上游自动发放，没有签到动作">无需签到</span>'
           : `<button class="btn mini" data-checkin="${esc(p.name)}" ${p.health?'':'disabled'}>签到</button>`}
       </div>
-      ${rows?`<div class="tblwrap"><table><caption class="sr-only">${esc(PLATFORM_LABEL[p.name]||p.name)} 账号列表</caption><thead><tr><th scope="col" class="num seq-cell">#</th><th scope="col">账号</th><th scope="col">区域</th><th scope="col" class="num">积分</th><th scope="col">余量</th><th scope="col">签到</th><th scope="col">并发</th><th scope="col">状态</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ${rows?`<div class="tblwrap"><table class="acct"><caption class="sr-only">${esc(PLATFORM_LABEL[p.name]||p.name)} 账号列表</caption><thead><tr><th scope="col" class="num seq-cell">#</th><th scope="col">账号</th><th scope="col" class="col-realm">区域</th><th scope="col" class="num col-credit">积分</th><th scope="col" class="col-bar">余量</th><th scope="col">签到</th><th scope="col" class="col-conc">并发</th><th scope="col" class="col-state">状态</th></tr></thead><tbody>${rows}</tbody></table></div>`
         :`<div class="empty">${p.error?esc(p.error):(rf?'该平台暂无'+REALM_LABEL[rf]+'账号':'该平台暂无账号')}</div>`}
     </div>`;
   }).join('')||'<div class="empty">没有匹配的账号</div>';
