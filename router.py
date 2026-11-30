@@ -596,6 +596,11 @@ _wb_realm_cache = {"ts": 0.0, "meta": {}, "refreshing": False}
 # 映射（引擎转发时自动重写为上游真名，客户端和目录始终用逻辑 id）。
 WB_INTL_ALIAS = {"deepseek-v4.1-flash": "deepseek-v4.1-flash-sg"}
 
+#: WorkBuddy 的网页能力伪模型（web gateway）。它们不转发给上游模型：调用即
+#: 直接搜索/抓网页并返回纯文本，不烧模型积分。模型页单独折叠成一组，
+#: 避免和聊天模型混排被误选。
+WB_WEB_MODELS = ("wb-search", "wb-fetch", "wb-search-fetch")
+
 
 def _wb_realm_fetch(up):
     """拉双区目录并写缓存；全部分区都失败时保留旧 meta（只推进 ts）。"""
@@ -7381,6 +7386,9 @@ class Handler(BaseHTTPRequestHandler):
                     "pro_locked": x["platform"] == "workbuddy" and _wb_entry_locked(x),
                     "multiplier": mult}
             item["caps"] = _model_caps(x)
+            if x["platform"] == "workbuddy" and x["public"] in WB_WEB_MODELS:
+                # 网页能力伪模型：不走上游聊天模型，模型页单独分组展示。
+                item["web_tool"] = True
             if x["platform"] == "workbuddy" and item["realms"]:
                 # 当前实际出口：区域专属 → 固定；双区 → wb_dual_prefer 决定
                 #（PRO 避让在 _wb_route_realm 里）。route_auto 表示出口由调度

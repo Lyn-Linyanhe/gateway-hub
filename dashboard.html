@@ -1519,14 +1519,20 @@ function renderModels(){
   document.getElementById('msel-count').textContent=MSEL.size;
   const groups={};
   items.forEach(m=>{ (groups[m.platform]=groups[m.platform]||[]).push(m); });
+  // 网页能力伪模型（wb-search / wb-fetch / wb-search-fetch）不转发给上游模型，
+  // 和聊天模型混在一起只会被误选。单独折叠成「工具模型」一组，默认收起。
+  const webTools=items.filter(m=>m.web_tool);
+  const chatItems=items.filter(m=>!m.web_tool);
+  const chatGroups={};
+  chatItems.forEach(m=>{ (chatGroups[m.platform]=chatGroups[m.platform]||[]).push(m); });
   function fmtMult(mult){
     if(!mult) return '<span class="sub-cell">—</span>';
     const tag=mult.source==='manual'?' <span class="pill purple">手记</span>':'';
     if(mult.valley!==undefined) return `<span class="mono">x${mult.factor}</span><div class="sub-cell">谷 x${mult.valley}</div>${tag}`;
     return `<span class="mono">x${mult.factor}</span>${tag}`;
   }
-  document.getElementById('model-groups').innerHTML=Object.keys(groups).map(pf2=>{
-    const rows=groups[pf2].map(m=>{
+  document.getElementById('model-groups').innerHTML=Object.keys(chatGroups).map(pf2=>{
+    const rows=chatGroups[pf2].map(m=>{
       const hid=hiddenSet.has(m.id);
       const realmPill=(m.realms&&m.realms.length===1)?` <span class="pill gray" title="上游仅在此区域提供该模型">${m.realms[0]==='cn'?'仅国内':'仅国际'}</span>`:'';
       const mediaPill=m.media?` <span class="pill ${m.media==='video'?'purple':'indigo'}" title="媒体模型：不进入 /v1/models，走 /v1/media/models 与生图/生视频接口">${m.media==='video'?'视频':'图片'}</span>`:'';
@@ -1583,7 +1589,7 @@ function renderModels(){
     return `<div style="margin-bottom:16px">
       <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px">
         <span class="name-cell" style="font-size:13px">${esc(PLATFORM_LABEL[pf2]||pf2)}</span>
-        <span class="sub-cell">${groups[pf2].length} 个 · 隐藏 ${groups[pf2].filter(m=>hiddenSet.has(m.id)).length}</span>
+        <span class="sub-cell">${chatGroups[pf2].length} 个 · 隐藏 ${chatGroups[pf2].filter(m=>hiddenSet.has(m.id)).length}</span>
         <span style="flex:1"></span>
         <button class="btn sec mini" data-mp="${esc(pf2)}" data-v="0">整平台隐藏</button>
         <button class="btn sec mini" data-mp="${esc(pf2)}" data-v="1">整平台显示</button>
@@ -1593,7 +1599,32 @@ function renderModels(){
         <th scope="col">模型</th><th scope="col">倍率</th><th scope="col" style="text-align:right">操作</th>
       </tr></thead><tbody>${rows}</tbody></table></div>
     </div>`;
-  }).join('') || '<div class="empty">没有匹配的模型</div>';
+  }).join('') || (webTools.length?'':'<div class="empty">没有匹配的模型</div>');
+  // 「工具模型」折叠组：网页搜索/抓取伪模型，调用即执行、不发往上游聊天模型。
+  if(webTools.length){
+    const wrows=webTools.map(m=>{
+      const hid=hiddenSet.has(m.id);
+      const st=hid?'<span class="pill gray">已隐藏</span>':'';
+      const act=hid?`<button class="btn mini" data-mv="${esc(m.id)}" data-v="1">恢复显示</button>`
+                   :`<button class="btn sec mini" data-mv="${esc(m.id)}" data-v="0">隐藏</button>`;
+      const kind=m.model==='wb-search'?'网页搜索':(m.model==='wb-fetch'?'网页抓取':'搜索并抓取正文');
+      return `<tr>
+        <td><input type="checkbox" class="msel-box" aria-label="选择 ${esc(m.id)}" data-msel="${esc(m.id)}" ${MSEL.has(m.id)?'checked':''}></td>
+        <td class="name-cell"><span class="mono">${esc(m.id)}</span> ${st}
+          <div class="sub-cell">${esc(kind)} · 直接执行，不发往上游模型，不消耗模型积分</div></td>
+        <td><span class="sub-cell">—</span></td><td style="text-align:right">${act}</td></tr>`;
+    }).join('');
+    document.getElementById('model-groups').innerHTML+=`<details style="margin-bottom:16px">
+      <summary style="cursor:pointer;display:flex;align-items:center;gap:10px;margin-bottom:6px">
+        <span class="name-cell" style="font-size:13px">工具模型</span>
+        <span class="sub-cell">${webTools.length} 个 · 网页搜索/抓取伪模型</span>
+      </summary>
+      <div class="tblwrap" tabindex="0" role="region" aria-label="工具模型列表"><table><caption class="sr-only">工具模型列表</caption><thead><tr>
+        <th scope="col" style="width:30px"></th>
+        <th scope="col">模型</th><th scope="col">倍率</th><th scope="col" style="text-align:right">操作</th>
+      </tr></thead><tbody>${wrows}</tbody></table></div>
+    </details>`;
+  }
   document.querySelectorAll('[data-mv]').forEach(b=>b.onclick=()=>setModelVisible({id:b.dataset.mv, visible:b.dataset.v==='1'}, b));
   document.querySelectorAll('[data-mp]').forEach(b=>b.onclick=()=>setModelVisible({platform:b.dataset.mp, visible:b.dataset.v==='1'}, b));
   document.querySelectorAll('[data-ratesave]').forEach(b=>b.onclick=()=>{
