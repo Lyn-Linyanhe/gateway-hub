@@ -3056,15 +3056,21 @@ def normalize_wb(a):
     # 浏览器时区与引擎不一致时，前端自己比会一直显示「待打卡」。
     last_dc = str(a.get("lastDailyChat") or "")
     today = time.strftime("%Y-%m-%d")
+    enabled = bool(a.get("enabled", True)) and not a.get("accountBanned")
+    checked_in = bool(ck.get("today_checked_in"))
+    realm = a.get("realm")
     return {
         "uid": a.get("uid"),
         "name": a.get("nickname") or (a.get("uid") or "")[:8],
         "sub": tier.get("package") or a.get("realm", ""),
-        "enabled": bool(a.get("enabled", True)) and not a.get("accountBanned"),
+        "enabled": enabled,
         "remain": _known_num(c.get("remain")), "size": _known_num(c.get("size")),
         "pct": c.get("remain_percent") or "",
-        "checked_in": bool(ck.get("today_checked_in")),
-        "can_checkin": bool(a.get("canCheckin")),
+        "checked_in": checked_in,
+        # 引擎的 canCheckin 是静态标记，签到后不会变 false；直接透传会让
+        # 已签到账号同时显示「今日已签」和「待签」。按「今天还能不能签」重算：
+        # 只有国内版有签到动作，国际版走每日活跃对话。
+        "can_checkin": bool(enabled and realm == "cn" and not checked_in),
         "can_daily_chat": bool(a.get("canDailyChat")),
         # canDailyChat 是静态标记（realm==intl 恒 true），「今天打过没有」的
         # 真实闸门是 lastDailyChat 的日期（引擎 can_daily_chat() 的判定口径）
@@ -3166,16 +3172,19 @@ def normalize_raccoon(a):
     只用来判断「今天领过没有」；paused/disabled 都表示当前不参与调度。
     """
     uid = str(a.get("uid") or "")
+    enabled = not a.get("disabled") and not a.get("paused")
+    checked_in = str(a.get("checked_in") or "") == _shanghai_today()
     return {
         "uid": uid,
         "name": a.get("nickname") or (uid[:8] if uid else "?"),
         "sub": "小浣熊",
-        "enabled": not a.get("disabled") and not a.get("paused"),
+        "enabled": enabled,
         "remain": _known_num(a.get("credits")),
         "size": None,
         "pct": "",
-        "checked_in": str(a.get("checked_in") or "") == _shanghai_today(),
-        "can_checkin": True,
+        "checked_in": checked_in,
+        # 与 WorkBuddy/CodeArts 同口径：已签/停用的账号不再显示「待签」。
+        "can_checkin": bool(enabled and not checked_in),
         "can_daily_chat": None,
         "realm": a.get("realm") if a.get("realm") in ("cn", "intl") else None,
         "streak": None,
@@ -3321,16 +3330,19 @@ def normalize_codearts(a):
             bits.append("数据陈旧，请重新同步")
         if bits:
             sub += " · " + " · ".join(bits)
+    checked_in = bool(ck.get("ok")) and checked_at == _shanghai_today()
+    enabled = not a.get("disabled")
     return {
         "uid": uid,
         "name": a.get("nickname") or a.get("user_name") or (uid[:8] if uid else "?"),
         "sub": sub,
-        "enabled": not a.get("disabled"),
+        "enabled": enabled,
         "remain": remain,
         "size": size,
         "pct": ("%.1f%%" % (remain / size * 100)) if (remain is not None and size) else "",
-        "checked_in": bool(ck.get("ok")) and checked_at == _shanghai_today(),
-        "can_checkin": True,
+        "checked_in": checked_in,
+        # 签完当天就不该再显示「待签」；enabled 也是必要条件。
+        "can_checkin": bool(enabled and not checked_in),
         "can_daily_chat": None,
         "realm": "cn",
         "streak": None,

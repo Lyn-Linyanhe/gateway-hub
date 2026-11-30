@@ -604,6 +604,45 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(clean['model_caps'], {})
         self.assertEqual(clean['disabled_models'], [])
 
+    def test_wb_can_checkin_false_after_signed_today(self):
+        """引擎 canCheckin 是静态标记：签到后仍为 true，不能直接透传。
+
+        否则账号行同时出现「今日已签」和「待签」，KPI 分母也被抬高。
+        """
+        normalize = self.ns['normalize_wb']
+        today = time.strftime("%Y-%m-%d")
+        signed = normalize({'uid': 'u1', 'realm': 'cn', 'enabled': True,
+                            'canCheckin': True,
+                            'credits': {'checkin': {'today_checked_in': True}}})
+        self.assertTrue(signed['checked_in'])
+        self.assertFalse(signed['can_checkin'])
+        pending = normalize({'uid': 'u2', 'realm': 'cn', 'enabled': True,
+                             'canCheckin': True,
+                             'credits': {'checkin': {'today_checked_in': False}}})
+        self.assertFalse(pending['checked_in'])
+        self.assertTrue(pending['can_checkin'])
+        # 国际版没有签到动作：即使未签到也不显示「待签」
+        intl = normalize({'uid': 'u3', 'realm': 'intl', 'enabled': True,
+                          'canCheckin': True, 'canDailyChat': True,
+                          'credits': {'checkin': {'today_checked_in': False}}})
+        self.assertFalse(intl['can_checkin'])
+        # 停用账号不显示「待签」
+        off = normalize({'uid': 'u4', 'realm': 'cn', 'enabled': False,
+                         'credits': {'checkin': {'today_checked_in': False}}})
+        self.assertFalse(off['can_checkin'])
+
+    def test_raccoon_can_checkin_false_after_signed_today(self):
+        norm = self.ns['normalize_raccoon']
+        today = self.ns['_shanghai_today']()
+        signed = norm({'uid': 'u1', 'credits': 10, 'checked_in': today})
+        self.assertTrue(signed['checked_in'])
+        self.assertFalse(signed['can_checkin'])
+        pending = norm({'uid': 'u2', 'credits': 10, 'checked_in': '2020-01-01'})
+        self.assertFalse(pending['checked_in'])
+        self.assertTrue(pending['can_checkin'])
+        paused = norm({'uid': 'u3', 'credits': 10, 'checked_in': '', 'paused': True})
+        self.assertFalse(paused['can_checkin'])
+
     def test_known_pool_routes_only_to_present_accounts(self):
         self.ns.update(_wb_realm_meta=lambda:{'m':{'realms':['cn','intl'],'pro':[]}},
             _wb_pool_state=lambda:{'known':True,'realms':{'intl':{'paid':False}}})
