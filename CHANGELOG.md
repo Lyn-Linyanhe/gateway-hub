@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v1.13.0 · 2026-12-02
 
 ### 移除 qoder / qwenwork 平台
 
@@ -81,4 +81,4 @@
 
 ## 已有版本
 
-历史版本与提交可在 Git 历史及 GitHub Releases 中查看。Unreleased 条目不表示已完成真实上游生成、计费或更新器回滚验证。
+历史版本与提交可在 Git 历史及 GitHub Releases 中查看。Release 条目不表示已完成真实上游生成、计费或更新器回滚验证。
