@@ -59,6 +59,16 @@
           "NO_PROXY": "*"
         }
       }
+    },
+    {
+      "name": "codearts",
+      "base_url": "http://127.0.0.1:8788",
+      "api_key": "wb-your-key",
+      "panel_password": "replace-with-your-engine-panel-password",
+      "codearts_backend": "workbuddy",
+      "headers": {
+        "X-Realm": "codearts"
+      }
     }
   ],
   "hidden_models": [],

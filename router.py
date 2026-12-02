@@ -1215,7 +1215,9 @@ def _automation_summary(result):
         return "引擎返回失败，请查看引擎状态"
     if result.get("skipped") or (isinstance(result.get("result"), dict)
                                   and result["result"].get("skipped")):
-        return "无需执行"
+        detail = ((result.get("result") or {}).get("msg")
+                  if isinstance(result.get("result"), dict) else None) or result.get("msg")
+        return str(detail) if detail else "无需执行"
     if result.get("ok") is True:
         return "已执行；积分到账以引擎/上游记录为准"
     return "已提交，等待上游确认"
@@ -2139,13 +2141,26 @@ def _stop_platform_locked(up, allow_external=False):
 def _set_platform_enabled(name, enabled):
     """写 disabled_platforms 并清掉受影响的缓存。"""
     with _config_lock:
-        disabled = {str(item) for item in (CONFIG.get("disabled_platforms") or [])}
+        had_key = "disabled_platforms" in CONFIG
+        prev = CONFIG.get("disabled_platforms")
+        prev_copy = list(prev) if isinstance(prev, list) else prev
+        disabled = {str(item) for item in (prev or [])}
         if enabled:
             disabled.discard(name)
         else:
             disabled.add(name)
         CONFIG["disabled_platforms"] = sorted(disabled)
-        save_config()
+        try:
+            save_config()
+        except OSError:
+            if had_key:
+                CONFIG["disabled_platforms"] = prev_copy
+            else:
+                CONFIG.pop("disabled_platforms", None)
+            raise
+    clear_status = globals().get("_clear_status_cache")
+    if callable(clear_status):
+        clear_status()
     global _catalog_pub_generation
     with _catalog_pub_lock:
         _catalog_pub_generation += 1
@@ -3179,6 +3194,9 @@ def normalize_raccoon(a):
     uid = str(a.get("uid") or "")
     enabled = not a.get("disabled") and not a.get("paused")
     checked_in = str(a.get("checked_in") or "") == _shanghai_today()
+    device_bound = str(a.get("device_bound") or "").strip()
+    if device_bound not in ("bound", "unbound"):
+        device_bound = ""
     return {
         "uid": uid,
         "name": a.get("nickname") or (uid[:8] if uid else "?"),
@@ -3188,8 +3206,9 @@ def normalize_raccoon(a):
         "size": None,
         "pct": "",
         "checked_in": checked_in,
-        # 与 WorkBuddy/CodeArts 同口径：已签/停用的账号不再显示「待签」。
-        "can_checkin": bool(enabled and not checked_in),
+        # 未绑可信设备时上游不发每日积分且 checkin_all 恒跳过，不标成可「待签」。
+        "can_checkin": bool(enabled and not checked_in and device_bound != "unbound"),
+        "device_bound": device_bound,
         "can_daily_chat": None,
         "realm": a.get("realm") if a.get("realm") in ("cn", "intl") else None,
         "streak": None,
@@ -3645,6 +3664,57 @@ def _raccoon_points_audit(up):
     with _raccoon_points_lock:
         _raccoon_points_cache.update(ts=time.time(), by_uid=by_uid)
     return by_uid
+
+
+STATUS_CACHE_TTL = 2.0
+_status_cache_lock = threading.Lock()
+_status_cache = {}
+
+
+def _clear_status_cache():
+    with _status_cache_lock:
+        _status_cache.clear()
+
+
+def _platform_status_cached(up, force=False):
+    """短时单飞共享的平台状态快照，避免 /api/status 与 /api/estimate 同时扇出 2 倍上游请求。"""
+    key = (
+        up.get("name"),
+        up.get("base_url"),
+        str(up.get("codearts_backend") or ""),
+    )
+    wait_event = None
+    with _status_cache_lock:
+        entry = _status_cache.get(key)
+        now = time.time()
+        if not force and entry:
+            if entry.get("event") is not None:
+                wait_event = entry["event"]
+            elif entry.get("data") is not None and now - entry.get("ts", 0.0) < STATUS_CACHE_TTL:
+                return dict(entry["data"])
+        if wait_event is None:
+            event = threading.Event()
+            _status_cache[key] = {"ts": 0.0, "data": None, "event": event}
+    if wait_event is not None:
+        wait_event.wait(timeout=30.0)
+        with _status_cache_lock:
+            entry = _status_cache.get(key)
+            if entry and entry.get("data") is not None:
+                return dict(entry["data"])
+        return platform_status(up)
+    try:
+        data = platform_status(up)
+        with _status_cache_lock:
+            _status_cache[key] = {"ts": time.time(), "data": data, "event": None}
+        return dict(data)
+    except Exception:
+        with _status_cache_lock:
+            cur = _status_cache.get(key)
+            if cur and cur.get("event") is event:
+                _status_cache.pop(key, None)
+        raise
+    finally:
+        event.set()
 
 
 def platform_status(up):
@@ -4909,7 +4979,8 @@ def estimate_snapshot(force=False):
         if name in ESTIMATE_EXCLUDED:
             # 引擎不提供余额与用量，估不出来（见 ESTIMATE_EXCLUDED 注释）。
             continue
-        st = platform_status(up)
+        status_fn = None if force else globals().get("_platform_status_cached")
+        st = status_fn(up, force=False) if callable(status_fn) else platform_status(up)
         accounts = [a for a in st.get("accounts", []) if a.get("enabled")]
         known_balances = [v for v in (_known_num(a.get("remain")) for a in accounts) if v is not None]
         known_balance = round(sum(known_balances), 2) if known_balances else None
@@ -5231,11 +5302,27 @@ def _raccoon_checkin_result(result):
             return {"error": f"小浣熊签到响应格式无效：{key} 计数缺失或不是非负整数"}
         counts[key] = value
     ok, failed, skipped = counts["ok"], counts["failed"], counts["skipped"]
+    details = result.get("details") or []
     rows = [{"ok": True} for _ in range(ok)]
     rows += [{"ok": False} for _ in range(failed)]
     rows += [{"ok": True, "skipped": True} for _ in range(skipped)]
-    return {"results": rows, "details": result.get("details") or [],
-            "job": result.get("job") or "checkin"}
+    out = {"results": rows, "details": details,
+           "job": result.get("job") or "checkin"}
+    if ok == 0 and failed == 0 and skipped > 0:
+        out["skipped"] = True
+    if skipped > 0:
+        lines = [str(line) for line in details if isinstance(line, str)]
+        reasons = []
+        for tag, label in (("unbound", "未绑可信设备（需先补绑设备）"),
+                           ("pending", "上游今日尚未发放"),
+                           ("ineligible", "无每日积分资格")):
+            matched = sum(1 for line in lines if f": {tag} " in line
+                          or f": {tag}—" in line or f": {tag} —" in line)
+            if matched:
+                reasons.append(f"{matched} 个{label}")
+        out["msg"] = (f"跳过 {skipped} 个账号：" + "、".join(reasons)
+                      if reasons else f"已跳过 {skipped} 个账号（未绑定设备、停用或暂未发放）")
+    return out
 
 
 def _checkin_tally(result):
@@ -5521,7 +5608,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _deny(self, code, message, err_type="invalid_request_error", headers=None):
         request_path, _ = _request_target(getattr(self, "path", ""))
-        if request_path == "/v1/messages":
+        if request_path in ("/v1/messages", "/v1/messages/count_tokens"):
             anthropic_type = "authentication_error" if code == 401 else err_type
             self._send_json(code, {"type": "error", "error": {
                 "type": anthropic_type, "message": message}}, headers=headers)
@@ -5636,7 +5723,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/tasks/"):
             return self._api_tasks_get(path.rsplit("/", 1)[-1])
         if path == "/api/logs":
-            return self._send_json(200, {"lines": "".join(tail_log())})
+            return self._send_json(200, {"lines": "\n".join(tail_log())})
         return self._deny(404, "未知路径")
 
     def do_POST(self):
@@ -5717,8 +5804,10 @@ class Handler(BaseHTTPRequestHandler):
         if (path in MEDIA_POST_PATHS
                 or (path.startswith("/v1/videos/") and path.endswith("/cancel"))):
             return self._media_post()
-        if path not in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
+        if path not in ("/v1/chat/completions", "/v1/responses",
+                        "/v1/messages", "/v1/messages/count_tokens"):
             return self._deny(404, "仅支持 /v1/* 与 /api/*")
+        is_count_tokens = (path == "/v1/messages/count_tokens")
 
         req = self._post_body
         t_parse = time.time()
@@ -5762,16 +5851,21 @@ class Handler(BaseHTTPRequestHandler):
 
         # 客户端视角的名字回显给客户端；上游拿真实模型名。
         req["model"] = upstream_model
-        payload = json.dumps(req, ensure_ascii=False).encode("utf-8")
-        t_payload = time.time()
-        stream = bool(req.get("stream"))
-        if stream and up["name"] == "codearts":
+        stream = False if is_count_tokens else bool(req.get("stream"))
+        raw_stream_opts = req.get("stream_options")
+        client_include_usage = (
+            isinstance(raw_stream_opts, dict) and bool(raw_stream_opts.get("include_usage"))
+        )
+        strip_usage_chunk = False
+        if stream and up["name"] == "codearts" and path == "/v1/chat/completions":
             # 上游默认不在 SSE 里带 usage；显式要求后会在 [DONE] 前补一个
-            # 仅含 usage 的帧。网关记账后会把该帧从客户端流里滤掉。
-            options = req.get("stream_options")
-            options = dict(options) if isinstance(options, dict) else {}
+            # 仅含 usage 的帧。若客户端原本未请求 include_usage，网关记账后滤掉该帧。
+            options = dict(raw_stream_opts) if isinstance(raw_stream_opts, dict) else {}
             options["include_usage"] = True
             req["stream_options"] = options
+            strip_usage_chunk = not client_include_usage
+        payload = json.dumps(req, ensure_ascii=False).encode("utf-8")
+        t_payload = time.time()
         log(f"{path} model={model} -> {up['name']}/{upstream_model} stream={stream}")
 
         client_h = dict(self.headers.items())
@@ -5863,6 +5957,7 @@ class Handler(BaseHTTPRequestHandler):
                                           t_route=t_route,
                                           usage_model=(upstream_model
                                                        if up["name"] == "codearts" else None),
+                                          strip_usage_chunk=strip_usage_chunk,
                                           usage_key_id=getattr(self, "auth_key_id", ""),
                                           usage_key_name=getattr(self, "auth_key_name", ""),
                                           usage_path=path, usage_platform=up["name"],
@@ -5886,15 +5981,16 @@ class Handler(BaseHTTPRequestHandler):
                 _api_key_note_usage(self.auth_key_id, self.auth_key_name, path,
                                     up["name"], model, False, status,
                                     usage=usage_for_key, ip=self._client_ip())
-            return self._relay_json(status, resp_headers, result, client_facing)
+            return self._relay_json(status, resp_headers, result,
+                                    None if is_count_tokens else client_facing)
 
     # ---- 转发实现 ----
 
     def _relay_stream(self, status, headers, chunks, client_facing, up,
                       t0=None, t_head=None, label="", t_parse=None, t_payload=None,
-                      t_route=None, usage_model=None, usage_key_id="",
-                      usage_key_name="", usage_path="", usage_platform="",
-                      usage_client_model=""):
+                      t_route=None, usage_model=None, strip_usage_chunk=False,
+                      usage_key_id="", usage_key_name="", usage_path="",
+                      usage_platform="", usage_client_model=""):
         self.send_response(status)
         ctype = headers.get("Content-Type", "text/event-stream")
         self.send_header("Content-Type", ctype)
@@ -5933,9 +6029,9 @@ class Handler(BaseHTTPRequestHandler):
                         found = _usage_from_payload(obj)
                         if found:
                             usage_found = _merge_usage(usage_found, found)
-                            # 只有 usage、没有 choices 的帧是 codearts 主动要的
-                            # 记账帧，客户端没请求过 include_usage，不能让它看到。
-                            if usage_model and obj.get("choices") == []:
+                            # 只有 usage、没有 choices 的帧是网关为 codearts 主动注入
+                            # include_usage 后多出来的记账帧；客户端原本没要时滤掉。
+                            if strip_usage_chunk and obj.get("choices") == []:
                                 drop_chunk = True
                     if drop_chunk:
                         continue
@@ -6095,6 +6191,27 @@ class Handler(BaseHTTPRequestHandler):
                               "hidden_count": sum(1 for i in items if i["hidden"]),
                               "hidden": sorted(_hidden_set()), "errors": errors})
 
+    @staticmethod
+    def _media_origin(headers, port):
+        if headers is not None:
+            raw_host = ""
+            if hasattr(headers, "get"):
+                raw_host = str(headers.get("Host") or headers.get("host") or "").strip()
+            if raw_host and re.fullmatch(
+                r"(?:[A-Za-z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]{1,5})?", raw_host
+            ):
+                proto_raw = ""
+                if hasattr(headers, "get"):
+                    proto_raw = str(
+                        headers.get("X-Forwarded-Proto")
+                        or headers.get("x-forwarded-proto")
+                        or ""
+                    )
+                proto = proto_raw.split(",", 1)[0].strip().lower()
+                scheme = "https" if proto == "https" else "http"
+                return f"{scheme}://{raw_host}"
+        return f"http://127.0.0.1:{port}"
+
     def _abs_media_url(self, url):
         """引擎回的是相对产物路径（/v1/videos/...?t=签名）；转成网关直链。
 
@@ -6105,7 +6222,8 @@ class Handler(BaseHTTPRequestHandler):
             port = CONFIG.get("listen_port") or 8787
             expires = str(int(time.time()) + 3600)
             signature = _media_link_signature(url, expires)
-            return f"http://127.0.0.1:{port}{url}&gw_exp={expires}&gw_sig={signature}"
+            origin = self._media_origin(getattr(self, "headers", None), port)
+            return f"{origin}{url}&gw_exp={expires}&gw_sig={signature}"
         return url
 
     def _media_rewrite(self, obj, client_facing):
@@ -6255,7 +6373,11 @@ class Handler(BaseHTTPRequestHandler):
     # ---- 控制台 API ----
 
     def _api_status(self):
-        platforms = [platform_status(up) for up in active_upstreams()]
+        status_fn = globals().get("_platform_status_cached")
+        platforms = [
+            status_fn(up, force=False) if callable(status_fn) else platform_status(up)
+            for up in active_upstreams()
+        ]
         # 「今日签到」KPI 把国际版活跃打卡也算进来：它没有签到动作，但同样
         # 是每天一次的收益；只统计 can_checkin 会让国际号永远不出现在分母里。
         # 分子分母都走同一个资格判定，避免出现「5/4」这种 checked > checkable。
@@ -6360,6 +6482,9 @@ class Handler(BaseHTTPRequestHandler):
         if tally is not None:
             payload["checked"], payload["total"] = tally
         log(f"checkin[{name}] ok={status['ok']} partial={status['partial']}")
+        clear_status = globals().get("_clear_status_cache")
+        if callable(clear_status):
+            clear_status()
         self._send_json(200, payload)
 
     def _api_automation_plan(self):
@@ -6611,7 +6736,9 @@ class Handler(BaseHTTPRequestHandler):
                  "scheduler/trigger", "tasks/run", "tasks/travel"},
         "qwenwork": {"admin/accounts/keepalive-all", "admin/credit-summary"},
         "raccoon": {"panel/api/checkin_all", "panel/api/balance_all",
-                    "panel/api/keepalive_all"},
+                    "panel/api/keepalive_all",
+                    "panel/api/accounts/bind-device-all"},
+        "codearts": {"codearts/keepalive", "codearts/overview"},
     }
 
     def _api_engine(self):
@@ -6629,6 +6756,8 @@ class Handler(BaseHTTPRequestHandler):
         allowed = self.ENGINE_WHITELIST.get(name, set())
         if path not in allowed:
             return self._deny(403, f"路径 `{path}` 不在 {name} 的自动化白名单内")
+        if name == "codearts" and not _codearts_workbuddy(up):
+            return self._deny(400, "当前 CodeArts 未使用 WorkBuddy 原生出口，请使用 /api/codearts/credits/sync")
         method = str(body.get("method") or "POST").upper()
         if method not in ("GET", "POST"):
             # 白名单按路径放行的是只读/动作类面板接口，不是任意方法网关
@@ -6636,12 +6765,17 @@ class Handler(BaseHTTPRequestHandler):
         payload = body.get("body") if isinstance(body.get("body"), dict) else {}
         # 每日活跃/成长任务这类要在引擎里跑真实会话的操作，耗时可能几分钟
         timeout = 300 if ("daily-chat" in path or "checkin_all" in path
+                          or "bind-device-all" in path
                           or path.startswith("tasks/")) else 60
         try:
             auth = ("none" if name == "qwenwork"
                     else "bearer" if name == "raccoon" else "panel")
             result = engine_request(up, method, "/" + path, payload, auth=auth, timeout=timeout)
             log(f"engine[{name}] {method} /{path} completed")
+            if method == "POST":
+                clear_status = globals().get("_clear_status_cache")
+                if callable(clear_status):
+                    clear_status()
             self._send_json(200, {"platform": name, "path": path,
                                   "result": result, **_action_status(result)})
         except urllib.error.HTTPError as exc:
@@ -6748,31 +6882,67 @@ class Handler(BaseHTTPRequestHandler):
         """GET /api/gwconfig 读、POST /api/gwconfig 写（白名单字段）。
 
         hide_pro_locked: PRO 专属模型在账号池无付费账号时是否自动隐藏；
-        wb_dual_prefer: 双区模型出口偏好 auto（按临期紧迫度）/cn/intl。
+        wb_dual_prefer: 双区模型出口偏好 auto（按临期紧迫度）/cn/intl；
+        automation_daily: 网关每日定时签到开关与时间。
         """
         if self.command == "GET":
             return self._send_json(200, {"ok": True,
                 "hide_pro_locked": bool(CONFIG.get("hide_pro_locked", True)),
                 "wb_dual_prefer": (CONFIG.get("wb_dual_prefer") or "auto").lower(),
                 "disabled_platforms": sorted(_disabled_platforms()),
+                "automation_daily": _automation_daily_cfg(),
+                "automation_daily_state": _automation_daily_state(),
                 "wb_realms": ((_wb_pool_state().get("realms") or {})
                               if platform_enabled("workbuddy") else {})})
         body = self._post_body
         updates = {}
         if "hide_pro_locked" in body:
-            updates["hide_pro_locked"] = bool(body.get("hide_pro_locked"))
+            raw_hide = body.get("hide_pro_locked")
+            if not isinstance(raw_hide, bool):
+                return self._deny(400, "hide_pro_locked 必须是布尔值")
+            updates["hide_pro_locked"] = raw_hide
         if "wb_dual_prefer" in body:
             v = str(body.get("wb_dual_prefer") or "auto").lower()
             if v not in ("auto", "cn", "intl"):
                 return self._deny(400, "wb_dual_prefer 只能是 auto/cn/intl")
             updates["wb_dual_prefer"] = v
+        if "automation_daily" in body:
+            raw_daily = body.get("automation_daily")
+            if not isinstance(raw_daily, dict):
+                return self._deny(400, "automation_daily 必须是对象")
+            cur_daily = CONFIG.get("automation_daily")
+            next_daily = dict(cur_daily) if isinstance(cur_daily, dict) else {}
+            if "enabled" in raw_daily:
+                if not isinstance(raw_daily.get("enabled"), bool):
+                    return self._deny(400, "automation_daily.enabled 必须是布尔值")
+                next_daily["enabled"] = raw_daily["enabled"]
+            if "time" in raw_daily:
+                raw_time = str(raw_daily.get("time") or "").strip()
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", raw_time):
+                    return self._deny(400, "automation_daily.time 必须是 HH:MM（24 小时制）")
+                next_daily["time"] = raw_time
+            updates["automation_daily"] = next_daily
         if not updates:
-            return self._deny(400, "没有可更新的字段（白名单: hide_pro_locked, wb_dual_prefer）")
+            return self._deny(400, "没有可更新的字段（白名单: hide_pro_locked, wb_dual_prefer, automation_daily）")
         with _config_lock:
+            sentinel = object()
+            prev = {k: CONFIG.get(k, sentinel) for k in updates}
             CONFIG.update(updates)
-            save_config()
+            try:
+                save_config()
+            except OSError as exc:
+                for k, old in prev.items():
+                    if old is sentinel:
+                        CONFIG.pop(k, None)
+                    else:
+                        CONFIG[k] = old
+                return self._send_json(500, {"ok": False, "error": f"配置写入失败，已保留原设置: {exc}"})
         log(f"gwconfig 更新: {json.dumps(updates, ensure_ascii=False)}")
-        self._send_json(200, {"ok": True, **updates})
+        payload = {"ok": True, **updates}
+        if "automation_daily" in updates:
+            payload["automation_daily"] = _automation_daily_cfg()
+            payload["automation_daily_state"] = _automation_daily_state()
+        self._send_json(200, payload)
 
     def _api_codearts_credits_sync(self):
         """手动刷新 CodeArts 余额快照（面板「同步余额」按钮）。"""
@@ -6780,6 +6950,9 @@ class Handler(BaseHTTPRequestHandler):
         if not out.get("ok"):
             return self._send_json(502, {"ok": False, "error": out.get("error")})
         snap = out.get("snapshot") or {}
+        clear_status = globals().get("_clear_status_cache")
+        if callable(clear_status):
+            clear_status()
         return self._send_json(200, {"ok": True, "snapshot": snap,
                                      "output": out.get("output")})
 
@@ -6812,7 +6985,7 @@ class Handler(BaseHTTPRequestHandler):
             for up in CONFIG["upstreams"]:
                 proc = _platform_process(up)
                 raw_launch = up.get("launch") if isinstance(up.get("launch"), dict) else {}
-                items.append({
+                entry = {
                     "name": up["name"],
                     "enabled": platform_enabled(up["name"]),
                     "base_url": up.get("base_url", ""),
@@ -6822,7 +6995,12 @@ class Handler(BaseHTTPRequestHandler):
                                 "timeout": raw_launch.get("timeout")}
                                if raw_launch else None),
                     "process": proc,
-                })
+                }
+                if up["name"] == "codearts":
+                    entry["codearts_backend"] = (
+                        "workbuddy" if _codearts_workbuddy(up) else "codearts2api"
+                    )
+                items.append(entry)
             return self._send_json(200, {"ok": True, "platforms": items,
                                          "disabled": sorted(_disabled_platforms()),
                                          "observed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime())})
@@ -6833,25 +7011,34 @@ class Handler(BaseHTTPRequestHandler):
             return self._deny(404, f"未知平台 `{name}`")
         if "launch" in body:
             launch = body.get("launch")
-            if launch is None:
-                up.pop("launch", None)
-            elif isinstance(launch, dict):
-                candidate = {"command": launch.get("command"),
-                             "cwd": launch.get("cwd") or None,
-                             "timeout": launch.get("timeout") or 30}
-                # 控制台只编辑命令/目录；env 由 config.json 维护，别在保存时丢掉
-                # （例如 Trae 的 QODER_DISABLE / 默认区域）。
-                old_env = (up.get("launch") or {}).get("env") \
-                    if isinstance(up.get("launch"), dict) else None
-                if isinstance(old_env, dict) and old_env:
-                    candidate["env"] = old_env
-                if _launch_spec({"name": name, "launch": candidate}) is None:
-                    return self._deny(400, "启动命令无效：command 需要字符串或非空数组，cwd 必须存在")
-                up["launch"] = candidate
-            else:
-                return self._deny(400, "launch 必须是对象或 null")
             with _config_lock:
-                save_config()
+                had_launch = "launch" in up
+                prev_launch = dict(up["launch"]) if isinstance(up.get("launch"), dict) else up.get("launch")
+                if launch is None:
+                    up.pop("launch", None)
+                elif isinstance(launch, dict):
+                    candidate = {"command": launch.get("command"),
+                                 "cwd": launch.get("cwd") or None,
+                                 "timeout": launch.get("timeout") or 30}
+                    # 控制台只编辑命令/目录；env 由 config.json 维护，别在保存时丢掉
+                    # （例如 Trae 的 QODER_DISABLE / 默认区域）。
+                    old_env = (up.get("launch") or {}).get("env") \
+                        if isinstance(up.get("launch"), dict) else None
+                    if isinstance(old_env, dict) and old_env:
+                        candidate["env"] = old_env
+                    if _launch_spec({"name": name, "launch": candidate}) is None:
+                        return self._deny(400, "启动命令无效：command 需要字符串或非空数组，cwd 必须存在")
+                    up["launch"] = candidate
+                else:
+                    return self._deny(400, "launch 必须是对象或 null")
+                try:
+                    save_config()
+                except OSError as exc:
+                    if had_launch:
+                        up["launch"] = prev_launch
+                    else:
+                        up.pop("launch", None)
+                    return self._send_json(500, {"ok": False, "error": f"配置写入失败，已保留原设置: {exc}"})
             log(f"platform[{name}] launch 已更新")
             return self._send_json(200, {"ok": True, "platform": name,
                                          "launch_configured": _launch_spec(up) is not None})
@@ -6862,12 +7049,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(409, {"ok": False, "platform": name,
                                              "action": action,
                                              "error": result.get("error", "")})
+            clear_status = globals().get("_clear_status_cache")
+            if callable(clear_status):
+                clear_status()
             log(f"platform[{name}] {action}: {json.dumps(result, ensure_ascii=False)}")
             return self._send_json(200, {"ok": True, "platform": name,
                                          "action": action, **result})
         if "enabled" in body:
-            enabled = bool(body.get("enabled"))
-            disabled = _set_platform_enabled(name, enabled)
+            enabled = body.get("enabled")
+            if not isinstance(enabled, bool):
+                return self._deny(400, "enabled 必须是布尔值")
+            try:
+                disabled = _set_platform_enabled(name, enabled)
+            except OSError as exc:
+                return self._send_json(500, {"ok": False, "error": f"配置写入失败，已保留原设置: {exc}"})
             process = None
             if enabled:
                 # 打开开关 = 引擎也要起来：没在跑就按 launch 启动。
@@ -7447,14 +7642,25 @@ class Handler(BaseHTTPRequestHandler):
         mid = str(body.get("id") or "").strip()
         if not mid:
             return self._deny(400, "需要 id（平台/模型 全名）")
+        if "fav" not in body or not isinstance(body.get("fav"), bool):
+            return self._deny(400, "fav 必须是布尔值")
         with _config_lock:
-            favs = set(CONFIG.get("favorite_models") or [])
+            had = "favorite_models" in CONFIG
+            prev = list(CONFIG.get("favorite_models") or [])
+            favs = set(prev)
             if body.get("fav"):
                 favs.add(mid)
             else:
                 favs.discard(mid)
             CONFIG["favorite_models"] = sorted(favs)
-            save_config()
+            try:
+                save_config()
+            except OSError as exc:
+                if had:
+                    CONFIG["favorite_models"] = prev
+                else:
+                    CONFIG.pop("favorite_models", None)
+                return self._send_json(500, {"ok": False, "error": f"配置写入失败，已保留原设置: {exc}"})
         self._send_json(200, {"ok": True, "favorites": sorted(favs)})
 
     def _api_model_rate(self):
@@ -7478,7 +7684,9 @@ class Handler(BaseHTTPRequestHandler):
         except (TypeError, ValueError):
             factor = 0.0
         with _config_lock:
-            custom = CONFIG.get("custom_multipliers") or {}
+            had = "custom_multipliers" in CONFIG
+            prev_custom = dict(CONFIG.get("custom_multipliers") or {})
+            custom = dict(prev_custom)
             if factor > 0:
                 custom[mid] = {"factor": round(factor, 8),
                                "note": str(body.get("note") or "")[:120],
@@ -7486,7 +7694,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 custom.pop(mid, None)
             CONFIG["custom_multipliers"] = custom
-            save_config()
+            try:
+                save_config()
+            except OSError as exc:
+                if had:
+                    CONFIG["custom_multipliers"] = prev_custom
+                else:
+                    CONFIG.pop("custom_multipliers", None)
+                return self._send_json(500, {"ok": False, "error": f"配置写入失败，已保留原设置: {exc}"})
         log(f"单价记录: {mid} = x{factor if factor > 0 else '(清除)'}")
         self._send_json(200, {"ok": True, "id": mid, "factor": factor if factor > 0 else None,
                               "custom": custom})
@@ -7523,7 +7738,12 @@ class Handler(BaseHTTPRequestHandler):
                     or any(f"{m.get('platform') or 'workbuddy'}/{m['public']}" == mid
                            for m in public_media_catalog()))
 
+        if not isinstance(body.get("visible"), bool):
+            return self._deny(400, "visible 必须是布尔值")
+
         with _config_lock:
+            had = "hidden_models" in CONFIG
+            prev = list(CONFIG.get("hidden_models") or [])
             hidden = _hidden_set()
             if "ids" in body:
                 ids = body.get("ids")
@@ -7559,7 +7779,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._deny(400, "需要 id/platform/visible 之一")
             CONFIG["hidden_models"] = sorted(hidden)
-            save_config()
+            try:
+                save_config()
+            except OSError as exc:
+                if had:
+                    CONFIG["hidden_models"] = prev
+                else:
+                    CONFIG.pop("hidden_models", None)
+                return self._send_json(500, {"ok": False, "error": f"配置写入失败，已保留原设置: {exc}"})
         log(f"模型可见性更新: 隐藏 {len(hidden)} 个")
         self._send_json(200, {"ok": True, "hidden": sorted(hidden), "hidden_count": len(hidden)})
 

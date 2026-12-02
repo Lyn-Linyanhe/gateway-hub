@@ -642,6 +642,15 @@ class GatewayTests(unittest.TestCase):
         self.assertTrue(pending['can_checkin'])
         paused = norm({'uid': 'u3', 'credits': 10, 'checked_in': '', 'paused': True})
         self.assertFalse(paused['can_checkin'])
+        unbound = norm({'uid': 'u4', 'credits': 100, 'checked_in': '2020-01-01',
+                        'device_bound': 'unbound'})
+        self.assertFalse(unbound['checked_in'])
+        self.assertFalse(unbound['can_checkin'])
+        self.assertEqual(unbound['device_bound'], 'unbound')
+        bound = norm({'uid': 'u5', 'credits': 100, 'checked_in': '2020-01-01',
+                      'device_bound': 'bound'})
+        self.assertTrue(bound['can_checkin'])
+        self.assertEqual(bound['device_bound'], 'bound')
 
     def test_known_pool_routes_only_to_present_accounts(self):
         self.ns.update(_wb_realm_meta=lambda:{'m':{'realms':['cn','intl'],'pro':[]}},
@@ -707,6 +716,42 @@ class GatewayTests(unittest.TestCase):
         status = self.ns['_action_status'](result)
         self.assertFalse(status['ok'])
         self.assertTrue(status['partial'])
+
+    def test_raccoon_checkin_skipped_unbound_summary_and_whitelist(self):
+        from unittest.mock import Mock
+        conv = self.ns['_raccoon_checkin_result']
+        skipped = conv({
+            'ok': 0, 'failed': 0, 'skipped': 2, 'job': 'checkin',
+            'details': [
+                '用户a(u1): unbound — 账号未绑定可信设备，上游不会发放每日积分',
+                '用户b(u2): unbound — 账号未绑定可信设备，上游不会发放每日积分',
+            ],
+        })
+        self.assertTrue(skipped.get('skipped'))
+        self.assertIn('2 个未绑可信设备', skipped.get('msg', ''))
+        self.assertTrue(self.ns['_action_status'](skipped)['ok'])
+        auto_scope = isolated(ROOT / "router.py", {"_automation_summary"})
+        summary = auto_scope["_automation_summary"]({"ok": True, "result": skipped})
+        self.assertIn("未绑可信设备", summary)
+        handler = object.__new__(self.ns["Handler"])
+        handler._send_json = Mock()
+        handler._deny = Mock()
+        self.assertIn("panel/api/accounts/bind-device-all",
+                      handler.ENGINE_WHITELIST["raccoon"])
+        cleared = []
+        self.ns.update(
+            CONFIG={"upstreams": [{"name": "raccoon", "base_url": "http://127.0.0.1:7867"}]},
+            platform_enabled=lambda name: True,
+            engine_request=Mock(return_value={"ok": 2, "results": [{"uid": "u1", "ok": True}, {"uid": "u2", "ok": True}]}),
+            _clear_status_cache=lambda: cleared.append(1),
+            log=lambda *_: None,
+        )
+        handler._post_body = {"platform": "raccoon", "path": "panel/api/accounts/bind-device-all", "method": "POST"}
+        handler._api_engine()
+        self.assertEqual(cleared, [1])
+        self.assertEqual(self.ns["engine_request"].call_args.kwargs.get("auth"), "bearer")
+        self.assertEqual(self.ns["engine_request"].call_args.kwargs.get("timeout"), 300)
+        self.assertTrue(handler._send_json.call_args.args[1]["ok"])
 
     def test_raccoon_checkin_result_requires_valid_counts(self):
         conv = self.ns['_raccoon_checkin_result']
@@ -2743,6 +2788,26 @@ class GatewayTests(unittest.TestCase):
             self.assertIn("line 4999", rows[-1])
             self.assertIn("[redacted]", rows[-1])
             self.assertNotIn("secret", rows[-1])
+
+            handler_scope = isolated(
+                ROOT / "router.py",
+                {"Handler", "tail_log", "_request_target"},
+                {"LOG_PATH": path, "os": os,
+                 "urlsplit": __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit,
+                 "_media_download_allowed": lambda *_: False})
+            from unittest.mock import Mock
+            handler = object.__new__(handler_scope["Handler"])
+            handler.path = "/api/logs"
+            handler._authorized = lambda: True
+            handler._send_json = Mock()
+            handler.do_GET()
+            handler._send_json.assert_called_once()
+            code, payload = handler._send_json.call_args.args[:2]
+            self.assertEqual(code, 200)
+            lines = payload["lines"].splitlines()
+            self.assertEqual(len(lines), 120)
+            self.assertIn("line 4999", lines[-1])
+            self.assertNotIn("secret", payload["lines"])
         finally:
             os.unlink(path)
 
@@ -3238,6 +3303,65 @@ class GatewayTests(unittest.TestCase):
         self.assertIn(over, message)
         self.assertIn("冷却", message)
 
+    def test_codearts_stream_injects_include_usage_and_preserves_client_opt(self):
+        import contextlib
+        from unittest.mock import Mock
+
+        for path, client_opts, expect_injected, expect_stripped in (
+                ('/v1/chat/completions', None, True, True),
+                ('/v1/chat/completions', {'include_usage': True}, True, False),
+                ('/v1/messages', None, False, False)):
+            with self.subTest(path=path, client_opts=client_opts):
+                req_body = {
+                    'model': 'codearts/deepseek-v4.1-flash-1017',
+                    'messages': [{'role': 'user', 'content': 'hi'}],
+                    'stream': True,
+                }
+                if client_opts is not None:
+                    req_body['stream_options'] = client_opts
+
+                sse_chunks = [
+                    b'data: {"model":"deepseek-v4.1-flash-1017","choices":[{"delta":{"content":"OK"}}]}\n\n',
+                    b'data: {"model":"deepseek-v4.1-flash-1017","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}\n\n',
+                    b'data: [DONE]\n\n',
+                ]
+                forward = Mock(return_value=(200, {'Content-Type': 'text/event-stream'}, iter(sse_chunks)))
+                record_usage = Mock()
+                self.ns.update(
+                    resolve_model=lambda m: ({'name': 'codearts'}, 'deepseek-v4.1-flash-1017', m, ''),
+                    _oversized_function_names=lambda *a, **k: [],
+                    forward=forward,
+                    _platform_inflight=lambda _: contextlib.nullcontext(),
+                    _record_codearts_usage=record_usage,
+                )
+                handler = self.post(path, json.dumps(req_body).encode())
+                out = io.BytesIO()
+                handler.send_response = Mock()
+                handler.send_header = Mock()
+                handler.end_headers = Mock()
+                handler.wfile = out
+                handler.do_POST()
+
+                forward.assert_called_once()
+                sent_payload = json.loads(forward.call_args.args[3].decode('utf-8'))
+                if expect_injected:
+                    self.assertEqual(sent_payload.get('stream_options'), {'include_usage': True})
+                else:
+                    self.assertNotIn('stream_options', sent_payload)
+
+                record_usage.assert_called_once()
+                self.assertEqual(record_usage.call_args.args[0], 'deepseek-v4.1-flash-1017')
+                self.assertEqual(record_usage.call_args.args[1]['total_tokens'], 15)
+                self.assertTrue(record_usage.call_args.args[2])
+
+                relayed = out.getvalue().decode('utf-8')
+                self.assertIn('"model": "codearts/deepseek-v4.1-flash-1017"', relayed)
+                self.assertIn('data: [DONE]', relayed)
+                if expect_stripped:
+                    self.assertNotIn('"choices": []', relayed)
+                else:
+                    self.assertIn('"choices": []', relayed)
+
     def test_automation_job_concurrent_reuse_and_retry_boundary(self):
         from concurrent.futures import ThreadPoolExecutor
         from types import SimpleNamespace
@@ -3437,6 +3561,46 @@ const single=render([{name:'workbuddy',health:true,inflight:0,base_url:'x',obser
 assert.equal((single.match(/class="realm-group"/g)||[]).length,0,'单区域不应插分组标题');
 assert.equal([...single.matchAll(/seq-cell">(\d+)</g)].map(m=>m[1]).join(','),'1,2','单区域仍要有序号');
 
+// 平台筛选下拉框均包含 codearts，且按 codearts 筛选账号只展示该平台
+for(const selectId of ['acc-platform-filter','model-filter','usage-filter']){
+  const match=html.match(new RegExp('<select[^>]*id="'+selectId+'"[\\s\\S]*?<\\/select>'));
+  assert.ok(match, selectId+' select not found');
+  assert.ok(/<option\s+value="codearts">/.test(match[0]), selectId+' should include codearts option');
+}
+const filterVals={'acc-platform-filter':'codearts','acc-realm-filter':'','acc-state-filter':'','acc-search':''};
+const fCtx={console,Math,Number,String,JSON,Date,Object,Array};
+vm.createContext(fCtx);
+vm.runInContext(
+  stubs.replace(/var __store=\{\};[\s\S]*?\};/,
+    "var __store={};const document={getElementById:(id)=>({value:("+JSON.stringify(filterVals)+")[id]||'',get textContent(){return '';},set textContent(v){__store['txt:'+id]=v;},get innerHTML(){return __store[id]||'';},set innerHTML(v){__store[id]=v;}}),querySelectorAll:()=>[]};")
+  +'\n'+extractFn('renderPlatforms'),
+  fCtx
+);
+const fStore=vm.runInContext('__store',fCtx);
+fCtx.renderPlatforms([
+  {name:'workbuddy',health:true,inflight:0,base_url:'http://127.0.0.1:8788',observed_at:'',data_state:'ok',balance_state:'ok',accounts:[{name:'wb1',realm:'cn',remain:10,size:null,enabled:true}]},
+  {name:'codearts',health:true,inflight:0,base_url:'http://127.0.0.1:8788',codearts_backend:'workbuddy',observed_at:'',data_state:'ok',balance_state:'ok',accounts:[{name:'ca1',realm:'cn',remain:50,size:100,enabled:true}]},
+]);
+const caOnly=fStore['platforms']||'';
+assert.ok(caOnly.includes('ca1') && !caOnly.includes('wb1'), 'acc-platform-filter=codearts should filter to codearts only');
+
+// 异常优先勾选时，停用/异常账号排在同组最前面，序号仍从 1 连续
+const sCtx={console,Math,Number,String,JSON,Date,Object,Array};
+vm.createContext(sCtx);
+vm.runInContext(
+  stubs.replace(/var __store=\{\};[\s\S]*?\};/,
+    "var __store={};const document={getElementById:(id)=>({value:'',checked:id==='acc-issue-first',get textContent(){return '';},set textContent(v){__store['txt:'+id]=v;},get innerHTML(){return __store[id]||'';},set innerHTML(v){__store[id]=v;}}),querySelectorAll:()=>[]};")
+  +'\n'+extractFn('renderPlatforms'),
+  sCtx
+);
+const sStore=vm.runInContext('__store',sCtx);
+sCtx.renderPlatforms([{name:'workbuddy',health:true,inflight:0,base_url:'http://127.0.0.1:8788',observed_at:'',data_state:'ok',balance_state:'ok',accounts:[
+  {name:'healthy-1',realm:'cn',remain:100,size:100,enabled:true},
+  {name:'broken-1',realm:'cn',remain:50,size:100,enabled:true,last_error:'expired'},
+]}]);
+const sortedHtml=sStore['platforms']||'';
+assert.ok(sortedHtml.indexOf('broken-1')<sortedHtml.indexOf('healthy-1'),'异常优先应把异常账号排到前面');
+
 console.log('dashboard accounts: realm grouping, continuous seq, single-realm fallback passed');
 '''
         script = "const html=" + json.dumps(_DASHBOARD_HTML) + ";" + chr(10) + script
@@ -3520,17 +3684,19 @@ vm.createContext(ctx);
 vm.runInContext(stubs+'\n'+extractFn('renderExpiring'),ctx);
 const store=vm.runInContext('__store',ctx);
 
-// 真实交错形状：WB 12-13 → Trae 12-22 → WB 12-23 → Trae 12-23 → WB 12-25 → Trae 12-27
+// 真实交错形状（均在 20 天临期阈值内）：WB 12-13 → Trae 12-22 → WB 12-23 → Trae 12-23 → WB 12-25 → Trae 12-27；另有 >20 天远期包应被过滤不显示
 const rows=[
-  {platform:'workbuddy',account:'493ef753',name:'CodeBuddy个人版拉新权益包',remain:82.07,expire:'2026-12-13 14:20:07',days_left:17.1},
-  {platform:'trae',account:'十***',name:'签到奖励',remain:92.38,expire:'2026-12-22 00:29',days_left:25.5},
-  {platform:'workbuddy',account:'384462',name:'Bonus Pack',remain:30,expire:'2026-12-23 01:52:24',days_left:26.6},
-  {platform:'trae',account:'十***',name:'签到奖励',remain:100,expire:'2026-12-23 09:03',days_left:26.8},
-  {platform:'workbuddy',account:'十二月',name:'裂变包',remain:100,expire:'2026-12-25 21:20:55',days_left:29.4},
-  {platform:'trae',account:'十***',name:'签到奖励',remain:100,expire:'2026-12-27 12:44',days_left:31.0},
+  {platform:'workbuddy',account:'493ef753',name:'CodeBuddy个人版拉新权益包',remain:82.07,expire:'2026-12-13 14:20:07',days_left:5.1},
+  {platform:'trae',account:'十***',name:'签到奖励',remain:92.38,expire:'2026-12-22 00:29',days_left:8.5},
+  {platform:'workbuddy',account:'384462',name:'Bonus Pack',remain:30,expire:'2026-12-23 01:52:24',days_left:11.6},
+  {platform:'trae',account:'十***',name:'签到奖励',remain:100,expire:'2026-12-23 09:03',days_left:12.8},
+  {platform:'workbuddy',account:'十二月',name:'裂变包',remain:100,expire:'2026-12-25 21:20:55',days_left:15.4},
+  {platform:'trae',account:'十***',name:'签到奖励',remain:100,expire:'2026-12-27 12:44',days_left:19.0},
+  {platform:'trae',account:'十***',name:'远期不展示包',remain:500,expire:'2027-01-15 12:00',days_left:25.0},
 ];
 ctx.renderExpiring(rows,[]);
 const out=store['expiring-list']||'';
+assert.ok(!out.includes('远期不展示包'),'20 天后到期的积分包不应在表格中展示');
 
 assert.equal((out.match(/class="realm-group"/g)||[]).length,2,'两个平台应各有一个分组标题');
 assert.ok(/WorkBuddy[\s\S]{0,60}?3 个临期包/.test(out),'WB 标题应含包数');
@@ -3568,16 +3734,37 @@ const vm=require('node:vm'), assert=require('node:assert/strict');
 const source=[...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)].map(m=>m[1]).join('\n');
 const elements=new Map();
 function element(id=''){
-  const classes=new Set(id==='usage-statview'?['hidden']:[]);
-  return {id,value:id==='usage-pagesize'?'10':'',textContent:'',innerHTML:'',style:{},dataset:{},options:[{text:'全部'}],
-    classList:{contains:k=>classes.has(k),add:k=>classes.add(k),remove:k=>classes.delete(k),toggle(k,on){if(on)classes.add(k);else classes.delete(k);}},
-    addEventListener(){},setAttribute(k,v){this.attrs=this.attrs||{};this.attrs[k]=v;this[k]=v;},removeAttribute(k){if(this.attrs)delete this.attrs[k];delete this[k];},focus(){},showModal(){this.open=true;},close(){this.open=false;},open:false,attrs:{},
-    prepend(){},querySelector(){return null;},querySelectorAll(){return []}};
+  const classes=new Set((id==='usage-statview'||id==='drawer-backdrop'||id==='cmd-backdrop')?['hidden']:[]);
+  const listeners=new Map();
+  const obj={id,value:id==='usage-pagesize'?'10':'',textContent:'',innerHTML:'',style:{},dataset:{},options:[{text:'全部'}],
+    children:[],parentNode:null,
+    classList:{contains:k=>classes.has(k),add:k=>classes.add(k),remove:k=>classes.delete(k),toggle(k,on){if(on===undefined)on=!classes.has(k);if(on)classes.add(k);else classes.delete(k);}},
+    addEventListener(ev,fn,opt){if(!listeners.has(ev))listeners.set(ev,[]);listeners.get(ev).push({fn,once:!!(opt&&opt.once)});},
+    dispatchEvent(ev){
+      const t=typeof ev==='string'?ev:ev.type;
+      const list=listeners.get(t)||[];
+      listeners.set(t,list.filter(x=>!x.once));
+      list.forEach(x=>x.fn.call(obj,typeof ev==='string'?{type:ev,target:obj}:ev));
+    },
+    setAttribute(k,v){this.attrs=this.attrs||{};this.attrs[k]=v;this[k]=v;},removeAttribute(k){if(this.attrs)delete this.attrs[k];delete this[k];},
+    focus(){},showModal(){this.open=true;},close(rv){if(rv!==undefined)this.returnValue=rv;this.open=false;this.dispatchEvent('close');},
+    open:false,attrs:{},
+    appendChild(child){if(child){child.parentNode=obj;obj.children.push(child);}return child;},
+    remove(){if(obj.parentNode){obj.parentNode.children=obj.parentNode.children.filter(c=>c!==obj);obj.parentNode=null;}},
+    get firstElementChild(){return obj.children[0]||null;},
+    prepend(child){if(child){child.parentNode=obj;obj.children.unshift(child);}return child;},
+    querySelector(sel){
+      if(sel==='button') return obj.children.find(c=>c.tagName==='button'||c._hasAction)||null;
+      return null;
+    },
+    querySelectorAll(){return [];}};
+  return obj;
 }
 function el(id){if(!elements.has(id))elements.set(id,element(id));return elements.get(id);}
 const navs=['overview','models'].map(v=>{const e=element();e.dataset.view=v;return e;});
 const usageTabs=['records','stats'].map((v,i)=>{const e=element();e.dataset.utab=v;e.attrs={'aria-selected':String(i===0)};e.getAttribute=k=>e.attrs[k];return e;});
 const views=['overview','models'].map(v=>el('view-'+v));
+const engineLinks=['workbuddy','codearts'].map(p=>{const e=element();e.dataset.engineLink=p;e.href='http://127.0.0.1:8788/';return e;});
 const copyButtons=[...html.matchAll(/data-media-copy="([^"]+)"/g)].map(m=>{
  const button=element();button.dataset.mediaCopy=m[1];
  const pre=html.match(new RegExp('<pre id="'+m[1]+'">([\\s\\S]*?)</pre>'));
@@ -3590,13 +3777,14 @@ navs[0].classList.add('active');views[0].classList.add('active');
 const store=new Map(), scheduledTimers=[];
 let fetchImpl=async()=>({ok:true,status:200,json:async()=>({})});
 const context=vm.createContext({console,Map,Set,Date,Promise,JSON,Number,String,Math,Array,Object,Error,AbortController,
- document:{getElementById:el,createElement:()=>element(),querySelectorAll:s=>s==='.nav'?navs:s==='.view'?views:s==='.usage-tab'?usageTabs:s==='[data-media-copy]'?copyButtons:[],querySelector:()=>null,
+ document:{getElementById:el,createElement:(tag='')=>{const e=element('');e.tagName=String(tag).toUpperCase();return e;},querySelectorAll:s=>s==='.nav'?navs:s==='.view'?views:s==='.usage-tab'?usageTabs:s==='[data-media-copy]'?copyButtons:s==='[data-engine-link]'?engineLinks:[],querySelector:()=>null,
    documentElement:{attrs:{},setAttribute(k,v){this.attrs[k]=v;}}},
  localStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)},
  fetch:(...a)=>fetchImpl(...a),setInterval:()=>1,clearInterval(){},setTimeout:(fn,ms)=>{scheduledTimers.push({fn,ms});return scheduledTimers.length;},clearTimeout(){},
  requestAnimationFrame(){},navigator:{clipboard:{writeText:async text=>{copiedText=text;}}},CSS:{escape:x=>x}});
 vm.runInContext(source,context);
 const run=s=>vm.runInContext(s,context);
+run("globalThis.__origLoadStatus=loadStatus;globalThis.__origLoadEstimate=loadEstimate;globalThis.__origRefreshView=refreshView;globalThis.__origApi=api;globalThis.__origToast=toast");
 const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=>data});
 (async()=>{
  await new Promise(resolve=>setImmediate(resolve));
@@ -3945,10 +4133,10 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  assert.equal(store.get('gh_theme'),'light');
  assert.equal(run("document.documentElement.attrs['data-theme']"),'light');
  // Startup must not force a full estimate recomputation on every page load.
- run("globalThis.__refreshCalls=[];refreshView=(view,force)=>{__refreshCalls.push({view,force});return Promise.resolve(true)};loadAll()");
+ run("globalThis.__realRefreshView=refreshView;globalThis.__refreshCalls=[];refreshView=(view,force)=>{__refreshCalls.push({view,force});return Promise.resolve(true)};loadAll()");
  assert.equal(run('JSON.stringify(__refreshCalls)'),JSON.stringify([{view:'overview',force:false}]));
  // Estimate is an independent panel: slow estimate must not hold status/recent rows loading.
- run("const realApi=api;globalThis.__finishEstimate=null;loadStatus=async()=>true;loadEstimate=()=>new Promise(resolve=>__finishEstimate=resolve);api=async()=>({rows:[],errors:{}})");
+ run("const realApi=api;globalThis.__realLoadStatus=loadStatus;globalThis.__realLoadEstimate=loadEstimate;globalThis.__finishEstimate=null;loadStatus=async()=>true;loadEstimate=()=>new Promise(resolve=>__finishEstimate=resolve);api=async()=>({rows:[],errors:{}})");
  let overviewDone=false;
  const overviewPromise=run('loadOverview(false)').then(()=>{overviewDone=true;});
  await new Promise(resolve=>setImmediate(resolve));
@@ -3968,6 +4156,307 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  const timeoutResult=await slowResult;
  assert.equal(timeoutResult.ok,false);
  assert.match(timeoutResult.error,/超时/);
+ // UX additions: estimate empty div, generic add-account copy, codearts automation,
+ // model copy button & in-place favorite, video cancel, cascading usage filters,
+ // log filtering, unlimited key limits, and logout.
+ run("api=__origApi;refreshView=__origRefreshView;loadStatus=__origLoadStatus;loadEstimate=__origLoadEstimate");
+ assert.equal(html.includes('杭州电子科技大学'),false);
+ assert.equal(run("!!AUTO_BUTTONS.codearts"),true);
+ assert.equal(run("AUTO_BUTTONS.codearts[0].items.some(i=>i.k==='checkin/codearts')"),true);
+ run("LAST_STATUS={platforms:[{name:'codearts',health:true,codearts_backend:'workbuddy',accounts:[{name:'c1',enabled:true,checked_in:true,remain:50}]}]};renderAutoCards()");
+ assert.doesNotMatch(el('auto-cards').innerHTML,/09:00 \/ 10:05/);
+ assert.match(el('auto-cards').innerHTML,/pf-badge/);
+ run("EST_CACHE={ts:0,data:null};fetchImpl=()=>new Promise(()=>{});loadEstimate(false)");
+ assert.doesNotMatch(el('overview-estimate').innerHTML,/<tr|<td/);
+ assert.match(el('overview-estimate').innerHTML,/class="empty"/);
+ run("renderOverview({platforms:[{name:'codearts',health:true,base_url:'http://127.0.0.1:8788',accounts:[{enabled:true,remain:80}]}],expiring:[{platform:'codearts',days_left:3}],kpi:{platforms_ok:1,platforms_total:1,accounts:1}});renderRecent({rows:[{iso:'2026-12-01T10:00',platform:'codearts',model:'m',total:10,outcome:'ok'}]})");
+ assert.match(el('realm-cards').innerHTML,/pf-badge/);
+ assert.match(el('realm-cards').innerHTML,/data-jump-platform="codearts"/);
+ assert.equal(el('overview-expiring-soon').textContent,'1 个');
+ assert.equal(el('overview-recent-count').textContent,'1 条');
+ run("CATALOG={items:[{id:'codearts/m1',platform:'codearts',model:'m1',fav:false}],hidden:[],total:1};renderModels()");
+ assert.match(el('model-groups').innerHTML,/data-copy-model="codearts\/m1"/);
+ fetchImpl=async(p,opt)=>p==='/api/models/favorite'?reply({ok:true}):reply({});
+ let favCatFetches=0;
+ const prevFetch=fetchImpl;
+ fetchImpl=async(p,opt)=>{if(p==='/api/catalog')favCatFetches++;return prevFetch(p,opt);};
+ await run("setFav('codearts/m1',true,null)");
+ assert.equal(favCatFetches,0);
+ assert.equal(run("CATALOG.items[0].fav"),true);
+ run("renderVideoTask({id:'vid-1',status:'queued',model:'workbuddy/v1'},'workbuddy/v1')");
+ assert.match(el('media-result').innerHTML,/data-video-cancel="vid-1"/);
+ let cancelled=[];
+ fetchImpl=async(p,opt)=>{if(p==='/v1/videos/vid-1/cancel'&&opt?.method==='POST'){cancelled.push(p);return reply({id:'vid-1',status:'cancelled'});}return reply({});};
+ run("confirmAction=async()=>true");
+ await run("cancelMediaVideo('vid-1',null)");
+ assert.deepEqual(cancelled,['/v1/videos/vid-1/cancel']);
+ assert.match(el('media-result').innerHTML,/已取消/);
+ el('usage-filter').value='raccoon';el('usage-model').value='wb-m';
+ run("USAGE={rows:[{platform:'workbuddy',model:'wb-m',account:'wb-a',total:10},{platform:'raccoon',model:'rc-m',account:'rc-a',total:20}]};renderUsage()");
+ assert.equal(el('usage-model').value,'');
+ assert.match(el('usage-model').innerHTML,/rc-m/);
+ assert.doesNotMatch(el('usage-model').innerHTML,/wb-m/);
+ fetchImpl=async()=>reply({lines:'[2026-12-01] ok\n[2026-12-01] ERROR boom'});
+ await run('loadLogs()');
+ el('log-level').value='err';
+ run('renderLogs()');
+ assert.match(el('logbody').innerHTML,/ERROR boom/);
+ assert.doesNotMatch(el('logbody').innerHTML,/ok/);
+ assert.equal(el('log-match-info').textContent,'显示 1 / 2 行');
+ run("KEYS_DATA=[{id:'k1',name:'friend',limits:{daily_tokens:0,daily_requests:0,concurrency:0,rpm:0,allowed_models:[]}}];openKeyDialog('k1')");
+ assert.equal(el('key-daily-tokens').value,'');
+ assert.equal(el('key-rpm').value,'');
+ store.set('gh_key','secret');
+ el('btn-logout-key').onclick();
+ assert.equal(store.get('gh_key'),undefined);
+ // Overview loadStatus error stays on overview; duplicate paste ignored when defaultPrevented.
+ run("LAST_STATUS=null");
+ fetchImpl=async p=>p==='/api/status'?reply({error:{message:'status boom'}},502):reply({ok:true,rows:[],errors:{}});
+ await run("refreshView('overview', true)");
+ assert.match(el('load-state-overview').innerHTML,/status boom/);
+ let pasteReads=0;
+ run("globalThis.__origLoadRef=loadMediaRefFile;loadMediaRefFile=()=>{__pasteCount++};globalThis.__pasteCount=0");
+ run("handleMediaPaste({defaultPrevented:true,clipboardData:{files:[{type:'image/png'}]}})");
+ assert.equal(run("__pasteCount"),0);
+ run("loadMediaRefFile=__origLoadRef");
+ // Sidebar engine links sync base_url and codearts backend label.
+ run("applyEngineLinks([{name:'workbuddy',enabled:true,base_url:'http://127.0.0.1:9788'},{name:'codearts',enabled:true,base_url:'http://127.0.0.1:9999',codearts_backend:'codearts2api'}])");
+ assert.equal(engineLinks[0].href,'http://127.0.0.1:9788/');
+ assert.equal(engineLinks[1].href,'http://127.0.0.1:9999/');
+ assert.match(engineLinks[1].textContent,/码道 CodeArts 面板/);
+ assert.equal(run("AUTO_BUTTONS.codearts.some(g=>g.items.some(i=>i.k==='engine/codearts/codearts/keepalive'&&i.when==='workbuddy'))"),true);
+ run("LAST_STATUS={platforms:[{name:'codearts',health:true,codearts_backend:'workbuddy',accounts:[{enabled:true}]}]};renderAutoCards()");
+ assert.match(el('auto-cards').innerHTML,/Token 保活/);
+ assert.doesNotMatch(el('auto-cards').innerHTML,/同步余额/);
+ run("LAST_STATUS={platforms:[{name:'codearts',health:true,codearts_backend:'codearts2api',accounts:[{enabled:true}]}]};renderAutoCards()");
+ assert.match(el('auto-cards').innerHTML,/同步余额/);
+ assert.doesNotMatch(el('auto-cards').innerHTML,/Token 保活/);
+ // Media video URL rewrite for remote tunnel, video options, and recent tasks.
+ run("const __origOrigin=gatewayOrigin;gatewayOrigin=()=>'https://hub.example.com'");
+ assert.equal(run("normalizeGatewayMediaUrl('http://127.0.0.1:8787/v1/videos/v1/content?t=1&gw_sig=x')"),'https://hub.example.com/v1/videos/v1/content?t=1&gw_sig=x');
+ assert.equal(run("normalizeGatewayMediaUrl('/v1/videos/v2/content?t=1&gw_sig=y')"),'https://hub.example.com/v1/videos/v2/content?t=1&gw_sig=y');
+ run("gatewayOrigin=__origOrigin");
+ run("MEDIA={items:[{id:'workbuddy/kling-video-v3',model:'kling-video-v3',platform:'workbuddy',kind:'video',tags:['text-to-video'],realms:['cn'],video:{minSeconds:3,maxSeconds:10,resolutions:['720P','1080P'],aspectRatios:['16:9','1:1']}}],hidden:[],errors:{}};renderMedia()");
+ assert.match(el('media-resolution').innerHTML,/1080P/);
+ assert.equal(el('media-seconds').min,'3');
+ assert.equal(el('media-seconds').max,'10');
+ run("MEDIA_REF='data:image/png;base64,AA==' ; updateMediaForm() ; MEDIA_REF=''");
+ assert.equal(el('media-aspect').disabled,true);
+ fetchImpl=async p=>p==='/v1/media/tasks'?reply({data:[{id:'vid-9',status:'completed',model:'kling-video-v3',url:'http://127.0.0.1:8787/v1/videos/vid-9/content?t=1'}]}):reply({});
+ await run("loadMediaTasks()");
+ assert.match(el('media-tasks-list').innerHTML,/vid-9/);
+ // Daily schedule UI + key model picker + jumpKey.
+ let dailyGwPosts=[];
+ fetchImpl=async(p,opt)=>{
+   if(p==='/api/gwconfig'&&opt?.method==='POST'){dailyGwPosts.push(JSON.parse(opt.body));return reply({ok:true,automation_daily:{enabled:true,time:'08:30'},automation_daily_state:{}});}
+   if(p==='/api/gwconfig') return reply({ok:true,automation_daily:{enabled:true,time:'08:30'},automation_daily_state:{last_success:'2026-12-01',attempts:{'2026-12-01':1}}});
+   return reply({});
+ };
+ await run("loadDailySchedule()");
+ assert.equal(el('cfg-daily-enabled').checked,true);
+ assert.equal(el('cfg-daily-time').value,'08:30');
+ assert.match(el('daily-schedule-info').textContent,/2026-12-01/);
+ await run("document.getElementById('btn-daily-cfg-save').onclick()");
+ assert.equal(dailyGwPosts.length,1);
+ assert.deepEqual(dailyGwPosts[0].automation_daily,{enabled:true,time:'08:30'});
+ run("CATALOG={items:[{id:'workbuddy/glm-5.3',platform:'workbuddy',model:'glm-5.3'}],hidden:[]};KEYS_DATA=[{id:'k1',name:'friend',limits:{allowed_models:['codearts/*']}}];openKeyDialog('k1')");
+ el('key-model-pick').value='workbuddy/glm-5.3';
+ el('key-model-pick').onchange();
+ assert.equal(el('key-models').value,'codearts/*, workbuddy/glm-5.3');
+ fetchImpl=async p=>p.startsWith('/api/usage')?reply({ok:true,rows:[{platform:'workbuddy',model:'m',key_name:'friend',total:12},{platform:'workbuddy',model:'m',key_name:'other',total:8}]}):reply({items:[]});
+ run("USAGE={rows:[{platform:'workbuddy',model:'m',key_name:'friend',total:12},{platform:'workbuddy',model:'m',key_name:'other',total:8}]};USAGE_LOADED=true;switchView('usage',{jumpKey:'friend'})");
+ await scheduledTimers.at(-1).fn();
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(el('usage-key').value,'friend');
+ assert.equal(run("usageFiltered().length"),1);
+ assert.equal(run("usageFiltered()[0].total"),12);
+ // Task 1 primitives: silent healthy load-state, stacked undo toast, dialog Esc sync, drawer, sortRows, clean CSS.
+ assert.equal(html.includes('.platform-controls'),false,'dead .platform-controls CSS should be removed');
+ for(const cls of ['.page-header','.control','.drawer','.toast-stack','.sortable-th','.wrap-cell']){
+   assert.ok(html.includes(cls), cls+' CSS primitive must exist');
+ }
+ run("VIEW_LOADED.set('models', Date.now()); VIEW_STATE.set('models', {loading:false,error:null}); renderViewState('models')");
+ assert.equal(el('load-state-models').innerHTML,'','healthy idle state should stay empty instead of 已更新 noise');
+ run("VIEW_STATE.set('models', {loading:true,error:null}); renderViewState('models')");
+ assert.equal(el('load-state-models').innerHTML,'','background poll while cached data exists should not flicker loading banner');
+ run("VIEW_LOADED.delete('models'); VIEW_STATE.set('models', {loading:true,error:null}); renderViewState('models')");
+ assert.match(el('load-state-models').innerHTML,/加载中/);
+ run("toast=__origToast");
+ el('toast-stack').children=[];
+ run("globalThis.__undoCount=0; toast('已隐藏 m1', {type:'warn', actionLabel:'撤销', onAction:()=>__undoCount++})");
+ assert.equal(el('toast-stack').children.length,1);
+ assert.equal(el('toast-announcement').textContent,'已隐藏 m1');
+ const toastBtn=el('toast-stack').children[0].children.find(c=>c.tagName==='BUTTON');
+ assert.ok(toastBtn,'action toast must include an action button');
+ toastBtn.onclick();
+ assert.equal(run('__undoCount'),1);
+ assert.equal(el('toast-stack').children.length,0);
+ run("openKeyDialog()");
+ assert.equal(el('key-dialog').classList.contains('hidden'),false);
+ el('key-dialog').close();
+ assert.equal(el('key-dialog').classList.contains('hidden'),true,'Esc/close on key-dialog must re-sync hidden class');
+ run("openDrawer('测试抽屉','副标题','<p>hello</p>',()=>{globalThis.__dMount=(globalThis.__dMount||0)+1;})");
+ assert.equal(el('drawer-backdrop').classList.contains('hidden'),false);
+ assert.equal(el('drawer-title').textContent,'测试抽屉');
+ assert.equal(run('__dMount'),1);
+ run("closeDrawer()");
+ assert.equal(el('drawer-backdrop').classList.contains('hidden'),true);
+ assert.deepEqual(Array.from(run("sortRows([{n:10},{n:null},{n:2}], x=>x.n, 'asc').map(x=>x.n)")),[2,10,null]);
+ // Task 2: 5+1 sidebar convergence, VIEW_ALIASES (#add -> accounts+drawer), parent nav highlight for auto/logs/keys, cmd palette & engine popover.
+ const navViews=[...html.matchAll(/<button[^>]*class="nav[^"]*"[^>]*data-view="([^"]+)"/g)].map(m=>m[1]);
+ assert.deepEqual(navViews,['overview','accounts','models','media','usage','settings'],'sidebar must converge to 5+1 workspace items');
+ assert.ok(html.includes('id="btn-engine-menu"')&&html.includes('id="engine-popover"'),'engine external links must collapse into #engine-popover');
+ const pairedViews=['overview','accounts','auto','models','media','usage','logs','settings','keys'].map(v=>el('view-'+v));
+ const pairedNavs=navViews.map(v=>{const e=element();e.dataset.view=v;return e;});
+ const allViewsBackup=views.slice(), allNavsBackup=navs.slice();
+ views.splice(0,views.length,...pairedViews);
+ navs.splice(0,navs.length,...pairedNavs);
+ fetchImpl=async()=>reply({ok:true,platforms:[],rows:[],items:[],keys:[],lines:''});
+ run("switchView('auto')");
+ assert.equal(el('view-auto').classList.contains('active'),true);
+ assert.equal(pairedNavs.find(n=>n.dataset.view==='accounts').classList.contains('active'),true,'auto must highlight parent accounts nav');
+ run("switchView('logs')");
+ assert.equal(el('view-logs').classList.contains('active'),true);
+ assert.equal(pairedNavs.find(n=>n.dataset.view==='usage').classList.contains('active'),true,'logs must highlight parent usage nav');
+ run("switchView('keys')");
+ assert.equal(el('view-keys').classList.contains('active'),true);
+ assert.equal(pairedNavs.find(n=>n.dataset.view==='settings').classList.contains('active'),true,'keys must highlight parent settings nav');
+ run("switchView('add')");
+ assert.equal(el('view-accounts').classList.contains('active'),true,'legacy add alias must land on accounts');
+ assert.equal(el('drawer-backdrop').classList.contains('hidden'),false,'legacy add alias must open add drawer');
+ run("closeDrawer()");
+ views.splice(0,views.length,...allViewsBackup);
+ navs.splice(0,navs.length,...allNavsBackup);
+ run("openCmdPalette('签到')");
+ assert.equal(el('cmd-backdrop').classList.contains('hidden'),false);
+ assert.match(el('cmd-list').innerHTML,/签到/);
+ run("closeCmdPalette()");
+ assert.equal(el('cmd-backdrop').classList.contains('hidden'),true);
+ // Task 3: Overview action queue, sortable account columns without duplicate unlimited balance, offline guard in add-drawer.
+ run("ACC_SORT={key:'remain',dir:'asc'}; renderPlatforms([{name:'qwenwork',health:true,inflight:0,base_url:'http://127.0.0.1:8792',accounts:[{name:'b-rich',realm:'cn',remain:500,size:null,enabled:true},{name:'a-low',realm:'cn',remain:80,size:null,enabled:true}]}])");
+ assert.ok(el('platforms').innerHTML.indexOf('a-low')<el('platforms').innerHTML.indexOf('b-rich'),'ACC_SORT remain asc must order low before rich');
+ assert.match(el('platforms').innerHTML,/data-add-account="qwenwork"/,'platform card header must embed + 添加账号 drawer trigger');
+ assert.match(el('platforms').innerHTML,/data-acc-sort="remain"/,'account table must render sortable remain header');
+ assert.match(el('platforms').innerHTML,/按量计费/,'unlimited balance row should not print duplicate number pill');
+ run("renderOverview({platforms:[{name:'trae',health:false,error:'offline',base_url:'http://127.0.0.1:8791',accounts:[{name:'t1',enabled:true,remain:10,can_checkin:true,checked_in:false}]}],expiring:[],kpi:{platforms_ok:0,platforms_total:1,accounts:1}})");
+ assert.match(el('overview-actions').innerHTML,/Trae/,'overview action queue must surface offline/issue platform');
+ run("LAST_STATUS={platforms:[{name:'trae',health:false,enabled:true,base_url:'http://127.0.0.1:8791',accounts:[]}]}; openAddAccountDrawer('trae')");
+ assert.match(el('drawer-body').innerHTML,/离线/,'add drawer must show offline engine warning');
+ assert.match(el('drawer-body').innerHTML,/id="drawer-add-start"[^>]*disabled/,'add drawer must disable OAuth start when engine is offline');
+ run("closeDrawer()");
+ // Task 4: 1-click single model hide (no confirm modal + Undo toast), batch/platform keep confirm, wrap-cell on model descriptions.
+ run("toast=__origToast; CATALOG={items:[{id:'codearts/m1',platform:'codearts',model:'m1',desc:'very long description text that should wrap cleanly inside column',fav:false}],hidden:[],total:1}; renderModels()");
+ assert.match(el('model-groups').innerHTML,/wrap-cell/,'model rows must allow natural text wrapping');
+ el('toast-stack').children=[];
+ let visPosts=[];
+ fetchImpl=async(p,opt)=>{ if(p==='/api/models/visibility'){ const b=JSON.parse(opt.body); visPosts.push(b); return reply({ok:true,hidden:b.visible?[]:['codearts/m1']}); } return reply({}); };
+ run("confirmAction=async()=>{throw new Error('single model hide must not open blocking confirm modal');}");
+ await run("setModelVisible({id:'codearts/m1',visible:false},null)");
+ assert.equal(visPosts.length,1);
+ assert.equal(el('toast-stack').children.length,1,'single model hide must show non-blocking Undo toast');
+ const mUndoBtn=el('toast-stack').children[0].children.find(c=>c.tagName==='BUTTON');
+ assert.ok(mUndoBtn&&mUndoBtn.textContent.includes('撤销'),'toast must offer 撤销 button');
+ await mUndoBtn.onclick();
+ assert.equal(visPosts.length,2);
+ assert.equal(visPosts[1].visible,true);
+ let platformModalCount=0;
+ run("confirmAction=async()=>{globalThis.__pm=(globalThis.__pm||0)+1;return false;}");
+ await run("setModelVisible({platform:'codearts',visible:false},null)");
+ assert.equal(run('__pm'),1,'platform-wide hide must still require confirmAction');
+ assert.equal(visPosts.length,2,'cancelling platform-wide hide must not POST');
+ // Task 5: Media docs moved into drawer/vault, checkbox selection incremental without full DOM rebuild, image result download + set-as-ref + gallery.
+ assert.ok(html.includes('id="media-help-vault"')&&html.includes('id="btn-open-media-docs"'),'media docs must live inside toggleable drawer vault');
+ run("MEDIA={items:[{id:'workbuddy/img-1',model:'img-1',platform:'workbuddy',kind:'image',tags:['text-to-image','image-to-image'],realms:['cn'],hidden:false}],hidden:[],errors:{}}; MEDIA_SELECTED.clear(); MEDIA_REF=''; renderMedia()");
+ const marker='<span data-keep-check="1"></span>';
+ el('media-models').innerHTML+=marker;
+ run("toggleMediaSelection('workbuddy/img-1', true)");
+ assert.ok(el('media-models').innerHTML.includes(marker),'selecting a media checkbox must update batch bar in place without blowing away #media-models DOM');
+ assert.equal(el('media-selected-count').textContent,'已选 1');
+ run("document.getElementById('media-model').value='workbuddy/img-1'; document.getElementById('media-prompt').value='sunrise';");
+ fetchImpl=async p=>p==='/v1/images/generations'?reply({model:'workbuddy/img-1',credit:6,data:[{url:'https://example.com/out.png'}]}):reply({});
+ await run("mediaGenerate()");
+ assert.match(el('media-result').innerHTML,/下载图片/,'image result must offer download link');
+ assert.match(el('media-result').innerHTML,/data-media-use-ref/,'image result must offer set-as-reference button');
+ assert.match(el('media-gallery').innerHTML,/https:\/\/example\.com\/out\.png/,'session gallery must record generated media');
+ run("useMediaResultAsRef('https://example.com/out.png')");
+ assert.equal(run('MEDIA_REF'),'https://example.com/out.png');
+ el('toast-stack').children=[];
+ run("confirmAction=async()=>{throw new Error('single media hide must not open blocking confirm modal');}");
+ fetchImpl=async(p,opt)=>p==='/api/models/visibility'?reply({ok:true,hidden:['workbuddy/img-1']}):reply({});
+ await run("setMediaVisible('workbuddy/img-1', false, null)");
+ assert.equal(el('toast-stack').children.length,1,'single media hide must show non-blocking Undo toast');
+ // Task 6: 1160px chart breakpoint, wide .chart-hit SVG zones, usage table sort, log-pause protection.
+ assert.ok(html.includes('min-width:1160px'),'usage-chart-grid dual-column breakpoint should lower to 1160px');
+ run("USAGE={rows:[{at:100,iso:'2026-12-01T10:00',platform:'workbuddy',model:'m-big',prompt:100,completion:20,total:120,cached:20,outcome:'ok'},{at:200,iso:'2026-12-01T10:10',platform:'workbuddy',model:'m-small',prompt:10,completion:5,total:15,cached:5,outcome:'ok'}],usd_cny:null}; USAGE_SORT={records:{key:'total',dir:'asc'},conv:{key:'',dir:'desc'},permodel:{key:'',dir:'desc'}}; renderUsage()");
+ assert.ok(el('usage-body').innerHTML.indexOf('m-small')<el('usage-body').innerHTML.indexOf('m-big'),'usage table sort total asc must place smaller row first');
+ assert.match(el('usage-charts').innerHTML,/class="chart-hit"/,'token chart must render wide transparent column hit rect');
+ assert.match(el('usage-cache').innerHTML,/class="chart-hit"/,'cache hit rate chart must render wide transparent column hit rect');
+ run("USAGE_SORT={records:{key:'',dir:'desc'},conv:{key:'',dir:'desc'},permodel:{key:'',dir:'desc'}}");
+ let logFetches=0;
+ el('log-level').value='';
+ el('logbody').innerHTML='<span>KEEP_LOG</span>';
+ el('log-pause').checked=true;
+ fetchImpl=async()=>{logFetches++;return reply({lines:'NEW_LOG'});};
+ await run("loadLogs(false)");
+ assert.equal(logFetches,0,'auto-poll loadLogs(false) must skip when #log-pause is checked');
+ assert.equal(el('logbody').innerHTML,'<span>KEEP_LOG</span>');
+ await run("loadLogs(true)");
+ assert.equal(logFetches,1,'manual loadLogs(true) must refresh even when #log-pause is checked');
+ assert.match(el('logbody').innerHTML,/NEW_LOG/);
+ el('log-pause').checked=false;
+ // Task 7: zero-fetch reveal key toggle, non-blocking startAutomationJob, aligned platform grid, wrap-cell keys, no static panel password filler card.
+ assert.equal(html.includes('<h3>引擎面板密码</h3>'),false,'static panel password filler card should be removed');
+ store.set('gh_key','agg-local-test-secret');
+ el('btn-reveal-key').textContent='显示';
+ el('set-key').textContent='••••••••';
+ let revealFetches=0;
+ fetchImpl=async()=>{revealFetches++;return reply({});};
+ el('btn-reveal-key').onclick();
+ assert.equal(revealFetches,0,'#btn-reveal-key must toggle locally with 0 fetch requests');
+ assert.equal(el('set-key').textContent,'agg-local-test-secret');
+ el('btn-reveal-key').onclick();
+ assert.equal(el('set-key').textContent,'••••••••');
+ run("confirmAction=async()=>{throw new Error('automation run must not block with confirm modal');}; AUTOMATION_IDEMPOTENCY=null; AUTOMATION_JOB=null;");
+ const autoPlan={version:'v-t7',steps:[{step_id:'wb.checkin',label:'WB Checkin',kind:'checkin',platform:'workbuddy',supported:true}]};
+ fetchImpl=async(p,opt)=>{
+   if(p==='/api/automation/plan') return reply({ok:true,...autoPlan});
+   if(p==='/api/automation/jobs'&&opt?.method==='POST') return reply({ok:true,job:{id:'job-t7',status:'running',completed:0,counts:{succeeded:0,skipped:0,failed:0,partial:0,unknown:0,submitted:0},steps:[{step_id:'wb.checkin',label:'WB Checkin',status:'running',summary:'running'}]}});
+   return reply({ok:true,platforms:[{name:'qoder',enabled:true,launch_configured:false,process:{managed:false,running:false,state:'unknown'}}]});
+ };
+ await run("startAutomationJob(null, undefined, true)");
+ assert.equal(run("AUTOMATION_JOB?.id"),'job-t7');
+ await run("loadPlatforms()");
+ assert.match(el('platform-list').innerHTML,/<table/,'platform process list should render as an aligned table grid');
+ run("KEYS_DATA=[{id:'k2',name:'Wrap',prefix:'sk-1',enabled:true,limits:{allowed_models:['a/1','b/2']},usage:{}}]; renderKeys()");
+ assert.match(el('keys-list').innerHTML,/wrap-cell/,'API keys allowed_models cell must allow natural wrapping');
+ const ovHtml=html.slice(html.indexOf('id="view-overview"'),html.indexOf('id="view-accounts"'));
+ assert.equal(ovHtml.includes('class="split-2"'),false,'overview platform cards, estimate, and expiring table should span full width rather than split-2');
+ run("renderExpiring([{platform:'workbuddy',account:'u',name:'pkg',remain:10,expire:'2026-12-20 12:00',days_left:5,burn_days:9}])");
+ assert.ok(el('expiring-list').innerHTML.indexOf('5 天')<el('expiring-list').innerHTML.indexOf('2026-12-20'),'remaining days badge should appear before exact expiration timestamp');
+ run("renderExpiring([{platform:'workbuddy',account:'u',name:'远期包',remain:50,expire:'2027-01-15 00:00',days_left:25.0}])");
+ assert.equal(el('expiring-list').innerHTML.includes('远期包'),false,'packages expiring after 20 days should be omitted');
+ assert.equal(el('overview-expiring-soon').textContent,'0 个');
+ // Raccoon unbound device state: honest skipped summary, no false 待签到 queue, bind-device CTA across views.
+ const raccoonBrief=run("briefForCheckin({ok:true,result:{results:[{ok:true,skipped:true},{ok:true,skipped:true}],details:['u1(1): unbound — x','u2(2): unbound — x'],job:'checkin',skipped:true,msg:'跳过 2 个账号：2 个未绑可信设备（需先补绑设备）'}})");
+ assert.match(raccoonBrief,/0\/2 成功/,'skipped raccoon accounts must not count as succeeded');
+ assert.match(raccoonBrief,/未绑可信设备/,'skipped raccoon brief must explain unbound cause');
+ assert.doesNotMatch(raccoonBrief,/2\/2 成功|job:/,'briefForCheckin must neither inflate ok count nor leak job field');
+ run("renderOverview({platforms:[{name:'raccoon',health:true,base_url:'http://127.0.0.1:7867',accounts:[{uid:'8061923',name:'u1',enabled:true,remain:100,checked_in:false,can_checkin:false,device_bound:'unbound'},{uid:'8062795',name:'u2',enabled:true,remain:200,checked_in:false,can_checkin:false,device_bound:'unbound'}]}],expiring:[],kpi:{platforms_ok:1,platforms_total:1,accounts:2}})");
+ assert.doesNotMatch(el('overview-actions').innerHTML,/待签到\/打卡/,'unbound raccoon accounts must not sit in pending check-in queue');
+ assert.match(el('overview-actions').innerHTML,/2 个账号未绑可信设备/,'overview queue must surface unbound raccoon accounts');
+ assert.match(el('overview-actions').innerHTML,/data-ov-bind-raccoon/,'overview queue must render one-click bind-device button');
+ run("renderPlatforms([{name:'raccoon',health:true,inflight:0,base_url:'http://127.0.0.1:7867',accounts:[{uid:'8061923',name:'u1',realm:'cn',remain:100,size:null,enabled:true,checked_in:false,can_checkin:false,device_bound:'unbound'}]}])");
+ assert.match(el('platforms').innerHTML,/未绑设备/,'raccoon account table must label unbound device accounts');
+ assert.match(el('platforms').innerHTML,/data-bind-raccoon/,'raccoon platform card header must expose bind-device button');
+ assert.equal(run("AUTO_BUTTONS.raccoon.some(g=>g.items.some(i=>i.k==='engine/raccoon/panel/api/accounts/bind-device-all'))"),true);
+ let bindPosts=[];
+ fetchImpl=async(p,opt)=>{
+   if(p==='/api/engine'&&opt?.method==='POST'){ bindPosts.push(JSON.parse(opt.body)); return reply({ok:true,platform:'raccoon',path:'panel/api/accounts/bind-device-all',result:{ok:2,results:[{uid:'8061923',ok:true},{uid:'8062795',ok:true}]}}); }
+   return reply({ok:true,platforms:[],expiring:[],kpi:{platforms_ok:1,platforms_total:1,accounts:2}});
+ };
+ await run("bindRaccoonDevices(null)");
+ assert.equal(bindPosts.length,1);
+ assert.equal(bindPosts[0].path,'panel/api/accounts/bind-device-all');
  console.log('dashboard offline: 503/retry, single-flight, invalidation, 401, pagination, cost coverage, unknown, result states, navigation, self-update, theme, load latency passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
@@ -4078,6 +4567,163 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
                 sys.modules.pop("gateway_update", None)
             else:
                 sys.modules["gateway_update"] = old
+
+
+    def test_count_tokens_route_preserves_shape_and_disables_stream(self):
+        import contextlib
+        from unittest.mock import Mock
+        forward = Mock(return_value=(200, {"Content-Type": "application/json"}, b'{"input_tokens":42}'))
+        self.ns.update(
+            resolve_model=lambda m: ({"name": "workbuddy", "base_url": "http://127.0.0.1:8788"},
+                                     "claude-sonnet", "workbuddy/claude-sonnet", None),
+            forward=forward,
+            _platform_inflight=lambda *_: contextlib.nullcontext(),
+            _wb_plan=lambda m, r, p, h: {"order": ["cn"], "key": None, "reasons": []},
+            _wb_retryable=lambda *a: False,
+            _wb_health_success=lambda *a: None,
+            _wb_sticky_set=lambda *a: None,
+            _wb_log_route=lambda *a, **k: None,
+            log=lambda *_: None,
+        )
+        obj = self.post("/v1/messages/count_tokens", json.dumps({
+            "model": "workbuddy/claude-sonnet",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        }).encode())
+        obj._send_json = Mock()
+        obj._relay_stream = Mock(side_effect=AssertionError("count_tokens must not stream"))
+        sent_chunks = []
+        obj.send_response = lambda code: sent_chunks.append(("code", code))
+        obj.send_header = lambda k, v: None
+        obj.end_headers = lambda: None
+        obj.wfile = Mock()
+        obj.do_POST()
+        self.assertEqual(forward.call_args.args[1:3], ("POST", "/v1/messages/count_tokens"))
+        self.assertEqual(forward.call_args.args[5], False)
+        written = json.loads(obj.wfile.write.call_args.args[0].decode("utf-8"))
+        self.assertEqual(written, {"input_tokens": 42})
+        self.assertNotIn("model", written)
+        # Error response on count_tokens uses Anthropic error envelope.
+        obj2 = self.post("/v1/messages/count_tokens", b"{}")
+        obj2._authorized = lambda: False
+        obj2._send_json = Mock()
+        obj2._deny = self.ns["Handler"]._deny.__get__(obj2)
+        obj2.do_POST()
+        self.assertEqual(obj2._send_json.call_args.args[1].get("type"), "error")
+
+    def test_abs_media_url_respects_forwarded_host_and_rejects_bad_host(self):
+        self.ns["CONFIG"] = {"listen_port": 8787}
+        obj = object.__new__(self.ns["Handler"])
+        obj.headers = {"Host": "hub.example.com", "X-Forwarded-Proto": "https"}
+        url = obj._abs_media_url("/v1/videos/a/content?t=1")
+        self.assertTrue(url.startswith("https://hub.example.com/v1/videos/a/content?t=1&gw_exp="))
+        obj.headers = {"Host": "evil.com/path@x"}
+        bad_fallback = obj._abs_media_url("/v1/videos/a/content?t=1")
+        self.assertTrue(bad_fallback.startswith("http://127.0.0.1:8787/v1/videos/a/content"))
+
+    def test_status_cache_coalesces_status_and_estimate(self):
+        from unittest.mock import Mock
+        calls = []
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def slow_status(up):
+            calls.append(up["name"])
+            entered.set()
+            gate.wait(timeout=2)
+            return {"name": up["name"], "health": True, "accounts": [], "inflight": 0, "expiring": []}
+
+        scope = isolated(ROOT / "router.py", {
+            "Handler", "_platform_status_cached", "_clear_status_cache", "estimate_snapshot",
+            "_known_num", "_num", "_credit_rate", "_estimate_at",
+        }, {
+            "CONFIG": {"upstreams": [{"name": "qoder", "base_url": "http://127.0.0.1:8790"}],
+                       "disabled_platforms": [], "listen_port": 8787},
+            "active_upstreams": lambda: [{"name": "qoder", "base_url": "http://127.0.0.1:8790"}],
+            "platform_status": slow_status,
+            "public_catalog": lambda: [],
+            "_model_hidden": lambda *_: False,
+            "_estimate_rows": lambda _: [],
+            "PLATFORM_BALANCE_UNIT": {"qoder": "积分"},
+            "ESTIMATE_EXCLUDED": set(),
+            "ESTIMATE_TTL": 120.0,
+            "_estimate_lock": threading.Lock(),
+            "_estimate_cache": {"ts": 0.0, "data": None},
+            "STATUS_CACHE_TTL": 5.0,
+            "_status_cache_lock": threading.Lock(),
+            "_status_cache": {},
+            "threading": threading,
+            "time": time,
+        })
+        handler = object.__new__(scope["Handler"])
+        handler.path = "/api/status"
+        handler._send_json = Mock()
+        t1 = threading.Thread(target=handler._api_status)
+        t2 = threading.Thread(target=lambda: scope["estimate_snapshot"](False))
+        t1.start()
+        entered.wait(timeout=2)
+        t2.start()
+        time.sleep(0.05)
+        gate.set()
+        t1.join(timeout=2)
+        t2.join(timeout=2)
+        self.assertEqual(calls, ["qoder"])
+        scope["_clear_status_cache"]()
+        self.assertEqual(scope["_status_cache"], {})
+
+    def test_gwconfig_automation_daily_strict_bool_and_rollback(self):
+        from unittest.mock import Mock
+        scope = isolated(ROOT / "router.py", {
+            "Handler", "_automation_daily_cfg", "_automation_daily_state", "_disabled_platforms",
+        }, {
+            "CONFIG": {"hide_pro_locked": True, "wb_dual_prefer": "auto",
+                       "disabled_platforms": [], "automation_daily": {"enabled": False, "time": "09:00"}},
+            "_config_lock": threading.RLock(),
+            "save_config": Mock(),
+            "_wb_pool_state": lambda: {"realms": {}},
+            "platform_enabled": lambda *_: False,
+            "log": lambda *_: None,
+            "AUTOMATION_DAILY_STATE": "",
+        })
+        h = object.__new__(scope["Handler"])
+        h.command = "POST"
+        h._send_json = Mock()
+        h._deny = Mock()
+        # Reject string boolean & bad time
+        h._post_body = {"hide_pro_locked": "false"}
+        h._api_gwconfig()
+        self.assertEqual(h._deny.call_args.args[0], 400)
+        h._deny.reset_mock()
+        h._post_body = {"automation_daily": {"enabled": True, "time": "25:99"}}
+        h._api_gwconfig()
+        self.assertEqual(h._deny.call_args.args[0], 400)
+        # Rollback in-memory CONFIG on save_config OSError
+        scope["save_config"] = Mock(side_effect=OSError("disk full"))
+        h._post_body = {"automation_daily": {"enabled": True, "time": "08:15"}}
+        h._api_gwconfig()
+        self.assertEqual(h._send_json.call_args.args[0], 500)
+        self.assertEqual(scope["CONFIG"]["automation_daily"], {"enabled": False, "time": "09:00"})
+
+    def test_codearts_engine_whitelist_and_example_config(self):
+        from unittest.mock import Mock
+        handler = object.__new__(self.ns["Handler"])
+        handler._send_json = Mock()
+        handler._deny = Mock()
+        self.ns["CONFIG"] = {"upstreams": [{"name": "codearts", "base_url": "http://127.0.0.1:8788"}]}
+        self.ns["platform_enabled"] = lambda name: True
+        handler._post_body = {"platform": "codearts", "path": "codearts/keepalive", "method": "POST"}
+        handler._api_engine()
+        self.assertEqual(handler._deny.call_args.args[0], 400)
+        handler._deny.reset_mock()
+        self.ns["CONFIG"] = {"upstreams": [{"name": "codearts", "base_url": "http://127.0.0.1:8788", "codearts_backend": "workbuddy"}]}
+        self.ns["engine_request"] = Mock(return_value={"ok": True})
+        self.ns["log"] = lambda *_: None
+        handler._api_engine()
+        self.assertEqual(handler._send_json.call_args.args[0], 200)
+        example = json.loads((ROOT / "config.example.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(example.get("api_key"), "")
+        self.assertTrue(any(u.get("name") == "codearts" for u in example.get("upstreams", [])))
+        self.assertFalse(any(u.get("panel_password") == "admin" for u in example.get("upstreams", [])))
 
 
 if __name__ == '__main__':
