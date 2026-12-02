@@ -1,8 +1,10 @@
 # 上游引擎本地补丁归档
 
-gateway-hub 依赖 5 个上游引擎。这些引擎由第三方维护，但我们在使用过程中
-给每一个都打了本地补丁（修 bug、补缺失的语义）。**引擎仓库的 remote 都是
-上游作者的仓库，我们的补丁不能推过去**，所以把补丁本体归档在这里，用途是：
+gateway-hub 当前接入 3 个上游引擎项目：workbuddy2api-hub、xiaohuanxiong2api、
+trae2api-hub（CodeArts 复用 WorkBuddy 原生出口）。这些引擎由第三方维护，但
+我们在使用过程中给每一个都打了本地补丁（修 bug、补缺失的语义）。**引擎仓库
+的 remote 都是上游作者的仓库，我们的补丁不能推过去**，所以把补丁本体归档在
+这里，用途是：
 
 1. 换机器 / 重装时能按这里的 patch 重建；
 2. 上游发新版时，用 patch 判断「哪些改动是我们的、会不会被覆盖」；
@@ -10,17 +12,18 @@ gateway-hub 依赖 5 个上游引擎。这些引擎由第三方维护，但我�
 
 > 这些 patch 只包含我们自己的改动，不含任何凭据、账号数据或运行时状态。
 
-## 当前状态（2026-11-26 全部升级到最新）
+## 当前状态（2026-12-02 全部升级到最新）
 
 | 引擎 | 版本 | 补丁文件 | 状态 |
 |---|---|---|---|
-| workbuddy2api-hub | 2.2.7 | `workbuddy-wb_proxy.patch`、`workbuddy-wb_accounts.patch` | 已移植到 2.2.7，计数与 2.2.1 一致 |
+| workbuddy2api-hub | 2.3.9 | `workbuddy-wb_proxy.patch`、`workbuddy-wb_accounts.patch` | 已移植到 2.3.9，计数与基线一致 |
 | xiaohuanxiong2api | v0.1.36 | `xhx2api.patch`、`xhx2api-account_expiry_test.go.txt` | 已 rebase 到 origin/main |
 | trae2api-hub | 1.7.2 | （见下） | 已 rebase；上游吸收了部分同类修复，我们的更细 |
-| qoder2api-hub | 1.10.4 | `qoder2api-hub.patch` | 已 rebase，零冲突 |
-| Buddy2api | 2.2.25 | `Buddy2api.patch` | 已 rebase，零冲突 |
 | codearts2api | v1.0.3 | 无 | **已停用（2026-11-29）**：CodeArts 改走 WorkBuddy 原生出口；目录仅保留回滚，不再更新/启动 |
 | WorkBuddy 原生 CodeArts | 随 workbuddy2api-hub | `wb_codearts.py` | `codearts_backend=workbuddy`；聊天/状态/用量/签到/余额均由 8788 提供 |
+
+> qoder2api-hub 与 Buddy2api(qwenwork) 已于 2026-12-02 从网关移除，不再参与
+> 目录、路由、状态轮询和更新检查；补丁文件仅作历史归档。
 
 ## 各补丁做了什么
 
@@ -72,7 +75,7 @@ gateway-hub 依赖 5 个上游引擎。这些引擎由第三方维护，但我�
 上游 1.7.2 的 #13/#12 做了「不伪造」，但没有保留缓存字段，所以我们的版本
 更完整，保留为 CHANGELOG 的 `[Unreleased]`。
 
-### qoder2api-hub
+### qoder2api-hub（已移除，仅归档）
 
 `qoder2api-hub.patch`：
 
@@ -80,7 +83,7 @@ gateway-hub 依赖 5 个上游引擎。这些引擎由第三方维护，但我�
 - `qoder_proxy.py` —— 账号级并发 `inflight` / `concurrencyLimit`
 - `qoder_scheduler.py` —— `status()` 重算 `next_run_time`
 
-### Buddy2api
+### Buddy2api（已移除，仅归档）
 
 `Buddy2api.patch`（最大的一份，+385/-127）：
 
@@ -89,7 +92,7 @@ gateway-hub 依赖 5 个上游引擎。这些引擎由第三方维护，但我�
 
 ## 应用方式
 
-**有 git 的引擎（trae / qoder / Buddy / xhx2api 源码树）**：优先 rebase，
+**有 git 的引擎（trae / xhx2api 源码树）**：优先 rebase，
 不要用 patch 硬打：
 
 ```bash

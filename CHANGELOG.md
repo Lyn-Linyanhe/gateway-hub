@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### 移除 qoder / qwenwork 平台
+
+- 从 `config.json` 上游清单、看板入口、账号/模型/用量筛选、添加账号页、平台动作与自动化步骤中移除 Qoder 和千问办公；`check_engine_updates.py` 不再检查 qoder2api-hub / Buddy2api / qwenwork2api。
+- 这两个平台此前已停用，但 `/api/platforms` 仍会串行健康探测两个已关闭端口（各约 2 秒），导致每次进设置页固定等 4 秒；移除后设置页平台来源从 4.1s 降到 40–80ms。
+- 设置页的更新检测改为不阻塞切页：平台列表先渲染，GitHub 版本检查结果稍后异步填充，网关重启后首次进设置页不再等 4–10 秒。
+- 引擎目录与账号数据未删除，仅从网关移除；需要回滚可恢复 `config.json.bak-20261202-remove-qoder-qwenwork`。
+
 ### CodeArts 切到 WorkBuddy 原生出口
 
 - `codearts` 上游支持 `codearts_backend=workbuddy`、固定 `headers`；聊天/Responses/Messages 自动带 `X-Realm: codearts`，不再依赖 codearts2api 的 7866 端口。

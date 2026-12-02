@@ -407,8 +407,6 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       <button class="row" id="btn-engine-menu" type="button" aria-expanded="false" aria-controls="engine-popover"><span>↗ 各引擎外部看板</span><span style="margin-left:auto">▾</span></button>
       <div class="engine-popover hidden" id="engine-popover">
         <a class="row" data-engine-link="workbuddy" href="http://127.0.0.1:8788/" target="_blank" rel="noopener">↗ WorkBuddy 引擎看板</a>
-        <a class="row" data-engine-link="qoder" href="http://127.0.0.1:8790/" target="_blank" rel="noopener">↗ Qoder 引擎看板</a>
-        <a class="row" data-engine-link="qwenwork" href="http://127.0.0.1:8792/" target="_blank" rel="noopener">↗ Buddy2api (QwenWork)</a>
         <a class="row" data-engine-link="raccoon" href="http://127.0.0.1:7867/panel/" target="_blank" rel="noopener">↗ 小浣熊 引擎面板</a>
         <a class="row" data-engine-link="trae" href="http://127.0.0.1:8791/" target="_blank" rel="noopener">↗ Trae 引擎看板</a>
         <a class="row" data-engine-link="codearts" href="http://127.0.0.1:8788/" target="_blank" rel="noopener">↗ 码道 CodeArts（WorkBuddy 出口）</a>
@@ -457,7 +455,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       </summary>
       <details class="section-help">
         <summary>查看计算口径</summary>
-        <p>WorkBuddy、Qoder、小浣熊按同模型实扣积分除以 token 数估算，小浣熊使用唯一关联的账单。千问办公以钱包实测均价校准模型样本，Trae 以累计实扣增量除以同期 token 数，再按官方倍率分配到各模型。平台积分单位各异。</p>
+        <p>WorkBuddy、小浣熊按同模型实扣积分除以 token 数估算，小浣熊使用唯一关联的账单。Trae 以累计实扣增量除以同期 token 数，再按官方倍率分配到各模型。平台积分单位各异。</p>
       </details>
       <div id="overview-estimate" class="est-list"><div class="empty">加载中…</div></div>
       <div class="sub" id="overview-estimate-note" style="margin-top:8px"></div>
@@ -487,7 +485,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
             <button class="subtab" type="button" data-subview="auto">定时与自动化</button>
           </div>
         </div>
-        <div class="pagesub">全平台账号池统一视图；区域标签按引擎返回的 realm（千问办公按登录域名后缀判定）。</div>
+        <div class="pagesub">全平台账号池统一视图；区域标签按引擎返回的 realm 判定。</div>
       </div>
       <div class="actions">
         <button class="btn mini" id="btn-open-add-drawer" data-open-add="" type="button">+ 添加账号</button>
@@ -498,8 +496,8 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       <label class="toolbar-label" for="acc-search">筛选账号</label>
       <input type="text" id="acc-search" placeholder="搜索账号或 UID" aria-label="搜索账号或 UID">
       <select id="acc-platform-filter" aria-label="账号平台">
-        <option value="">全部平台</option><option value="workbuddy">WorkBuddy</option><option value="qoder">Qoder</option>
-        <option value="qwenwork">千问办公</option><option value="raccoon">小浣熊</option><option value="trae">Trae</option><option value="codearts">码道 CodeArts</option>
+        <option value="">全部平台</option><option value="workbuddy">WorkBuddy</option>
+        <option value="raccoon">小浣熊</option><option value="trae">Trae</option><option value="codearts">码道 CodeArts</option>
       </select>
       <select id="acc-state-filter" aria-label="账号状态">
         <option value="">全部状态</option><option value="issue">有账号异常</option><option value="disabled">已停用</option>
@@ -530,23 +528,6 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
         <span id="wb-login-status" role="status" style="font-size:12px;color:var(--dim)"></span>
       </div>
       <div id="wb-link" class="empty">选择版本后点「生成授权链接」</div>
-    </div>
-    <div class="card">
-      <h3>Qoder <span class="sub">qoder.com.cn / qoder.com</span></h3>
-      <div class="toolbar">
-        <select id="qoder-realm" aria-label="Qoder 区域" class="control"><option value="cn">国内版 (qoder.com.cn)</option><option value="intl">国际版 (qoder.com)</option></select>
-        <button class="btn mini" id="qoder-start">生成授权链接</button>
-        <span id="qoder-login-status" role="status" style="font-size:12px;color:var(--dim)"></span>
-      </div>
-      <div id="qoder-link" class="empty">选择版本后点「生成授权链接」</div>
-    </div>
-    <div class="card">
-      <h3>千问办公 QwenWork <span class="sub">无 OAuth，走本地凭证</span></h3>
-      <div class="toolbar">
-        <button class="btn mini" id="qw-reimport">重新检测并导入</button>
-        <span style="font-size:12px;color:var(--dim)">在官方客户端登录（确认已切换到目标企业工作区）后点这里；凭证按 uid 更新，不覆盖已有账号。</span>
-      </div>
-      <div id="qw-status" role="status" class="empty"></div>
     </div>
     <div class="card">
       <h3>小浣熊 Raccoon <span class="sub">xiaohuanxiong.com</span></h3>
@@ -598,7 +579,6 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
         <input type="text" id="model-search" aria-label="搜索模型" placeholder="搜索模型">
         <select id="model-filter" aria-label="模型平台">
           <option value="">全部平台</option><option value="workbuddy">WorkBuddy</option>
-          <option value="qoder">Qoder</option><option value="qwenwork">千问办公</option>
           <option value="raccoon">小浣熊</option><option value="trae">Trae</option>
           <option value="codearts">码道 CodeArts</option>
         </select>
@@ -621,7 +601,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
         <button class="btn sec mini hidden" id="btn-model-hidden">查看已隐藏</button>
       </div>
       <div id="model-groups"></div>
-      <div class="sub" style="margin-top:10px">倍率口径：WorkBuddy = 官方 credits；Qoder = price_factor（峰/谷）；Trae = 官方 consumption_rate（信用消费倍率）；千问办公目录不暴露单价，使用短样本参考价并标注缓存假设，不再按余额差自动推算。PRO 专属模型在账号池没有付费账号时自动从 /v1/models 隐藏（config.json hide_pro_locked）。</div>
+      <div class="sub" style="margin-top:10px">倍率口径：WorkBuddy = 官方 credits；Trae = 官方 consumption_rate（信用消费倍率）。PRO 专属模型在账号池没有付费账号时自动从 /v1/models 隐藏（config.json hide_pro_locked）。</div>
     </div>
   </div>
 
@@ -865,7 +845,6 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
           <input type="text" id="usage-search" aria-label="搜索模型或账号" placeholder="搜索模型、账号">
           <select id="usage-filter" aria-label="用量平台">
             <option value="">全部平台</option><option value="workbuddy">WorkBuddy</option>
-            <option value="qoder">Qoder</option><option value="qwenwork">千问办公</option>
             <option value="raccoon">小浣熊</option><option value="trae">Trae</option>
             <option value="codearts">码道 CodeArts</option>
           </select>
@@ -917,7 +896,7 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
       <div class="card" style="margin-bottom:14px">
         <div class="flex-between">
           <h3 style="margin:0">换算统计 <span class="sub">平台 × 模型实扣对照</span></h3>
-          <span class="pill gray" title="实测积分/千tok = 实扣积分 ÷ 总token × 1000；缓存命中会拉低实测值；WorkBuddy 另有参考成本；千问办公/小浣熊上游只回 token，积分列显示 —">? 口径说明</span>
+          <span class="pill gray" title="实测积分/千tok = 实扣积分 ÷ 总token × 1000；缓存命中会拉低实测值；WorkBuddy 另有参考成本；上游只回 token 时积分列显示 —">? 口径说明</span>
         </div>
         <div class="tblwrap" style="margin-top:10px">
           <table><caption class="sr-only">按平台和模型换算用量</caption><thead><tr>
@@ -1018,9 +997,9 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
       <details class="section-help" style="margin-top:10px">
         <summary>查看执行逻辑与定时说明</summary>
         <div class="sub" style="margin-top:8px;line-height:1.95">
-          ① <b>定时调度器</b>在各引擎内自动跑：WorkBuddy 包含签到、国内活跃、国际打卡、旅行、盲盒、连登和夜猫子；一次性成长与活动流水线需要手动运行成长任务。Qoder 每日 09:00 / 10:05 / 21:00 签到。本页补做不改变定时计划。<br>
+          ① <b>定时调度器</b>在各引擎内自动跑：WorkBuddy 包含签到、国内活跃、国际打卡、旅行、盲盒、连登和夜猫子；一次性成长与活动流水线需要手动运行成长任务。本页补做不改变定时计划。<br>
           ② 同一动作执行期间按钮锁定，不会并发重复。<br>
-          ③ <b>一键全自动</b>顺序：WorkBuddy 签到+国际打卡 → 成长/活动任务 → 全账号领奖 → 猫猫旅行 → 连登/夜猫子 → Qoder 签到/福利/旅行 → 提交 WorkBuddy 补充巡检（国内活跃、Buddy 盲盒、保活）。最后一步为后台执行，提交成功后请看调度详情；夜猫子仅在夜间执行。千问办公积分自动发放；手机 App 对话任务需在官方 App 完成。
+          ③ <b>一键全自动</b>顺序：WorkBuddy 签到+国际打卡 → 成长/活动任务 → 全账号领奖 → 猫猫旅行 → 连登/夜猫子 → 提交 WorkBuddy 补充巡检（国内活跃、Buddy 盲盒、保活）。最后一步为后台执行，提交成功后请看调度详情；夜猫子仅在夜间执行。手机 App 对话任务需在官方 App 完成。
         </div>
       </details>
     </div>
@@ -1040,7 +1019,7 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
         <span style="flex:1"></span>
         <span style="font-size:12px;color:var(--dim)" id="wb-expiring-info">加载中…</span>
       </div>
-      <div class="sub" style="margin-top:8px">机制：账号有临期包（剩余>0 且到期在窗口内）时，派发队列按「紧迫度 × 剩余量」放大权重，最临期的优先消耗。Qoder / 千问办公无此调度维度（单池自动消耗）。改窗口立即生效，无需重启。</div>
+      <div class="sub" style="margin-top:8px">机制：账号有临期包（剩余>0 且到期在窗口内）时，派发队列按「紧迫度 × 剩余量」放大权重，最临期的优先消耗。改窗口立即生效，无需重启。</div>
     </div>
     <div class="card">
       <h3>操作结果 <span class="sub">保留最近 40 条 · 点「原始返回」展开引擎完整返回</span></h3>
@@ -1329,7 +1308,7 @@ try{
 const PLATFORM_LABEL = {workbuddy:'WorkBuddy', qoder:'Qoder', qwenwork:'千问办公', raccoon:'小浣熊', trae:'Trae', codearts:'码道 CodeArts'};
 const PF_COLOR={workbuddy:'var(--accent)', qoder:'#0891b2', qwenwork:'var(--orange)', raccoon:'#7c3aed', trae:'#0dbd8b', codearts:'#d946ef'};
 /* 平台遍历统一用这份顺序：新接平台只改这里，避免图表/汇总漏掉某个平台 */
-const PF_ORDER=['workbuddy','qoder','qwenwork','raccoon','trae','codearts'];
+const PF_ORDER=['workbuddy','raccoon','trae','codearts'];
 function showGate(){
   const gate=document.getElementById('gate');
   if(gate.open) return;
@@ -4426,23 +4405,6 @@ const AUTO_BUTTONS={
       {t:'立即巡检一轮', d:'让引擎调度器马上跑一轮；会重复当日已完成的动作，一般不用手动点', k:'engine/workbuddy/scheduler/trigger', run:b=>runEngine({platform:'workbuddy',path:'scheduler/trigger'},b)},
     ]},
   ],
-  qoder:[
-    {g:'每日', items:[
-      {t:'签到', d:'每日签到领取基础额度（10:00 刷新窗口）', k:'checkin/qoder', run:b=>doCheckin('qoder',b), primary:true},
-      {t:'领取全部福利', d:'每日 Credits + 活动奖励 + Pro 包，一次领完', k:'task/run/qoder', run:b=>runTask('run','qoder',b), primary:true},
-      {t:'猫猫旅行', d:'派出/召回猫猫并领取旅行奖励', k:'task/travel/qoder', run:b=>runTask('travel','qoder',b)},
-    ]},
-    {g:'维护', items:[
-      {t:'Token 保活', d:'刷新账号凭证', k:'engine/qoder/accounts/refresh', run:b=>runEngine({platform:'qoder',path:'accounts/refresh'},b)},
-      {t:'积分刷新', d:'重新拉取积分快照', k:'engine/qoder/accounts/credits', run:b=>runEngine({platform:'qoder',path:'accounts/credits'},b)},
-    ]},
-  ],
-  qwenwork:[
-    {g:'每日', items:[
-      {t:'保活 + 领取', d:'刷新凭证并触发当日企业积分领取（积分本身由上游自动发放）', k:'engine/qwenwork/admin/accounts/keepalive-all',
-       run:b=>runEngine({platform:'qwenwork',path:'admin/accounts/keepalive-all',body:{channels:['qwenwork']}},b)},
-    ]},
-  ],
   raccoon:[
     {g:'每日', items:[
       {t:'签到', d:'领取小浣熊每日积分（今天已领过的账号会跳过）', k:'checkin/raccoon', run:b=>doCheckin('raccoon',b), primary:true},
@@ -4490,15 +4452,13 @@ function renderAutoCards(){
     const intlUnverified=intlAccs.filter(a=>intlPunched(a)&&a.daily_chat_verified!==true).length;
     const punch=intlAccs.filter(a=>!intlPunched(a)).length;
     let foot;
-    if(p.name==='qwenwork') foot='每日积分由上游发放；保活执行结果与奖励到账分别确认。凭证或余额状态异常时，请检查官方客户端及账号状态。';
-    else if(p.name==='raccoon'){
+    if(p.name==='raccoon'){
       const unbound=accs.filter(a=>a.device_bound==='unbound'&&!a.checked_in).length;
       foot=`已签 ${signed}/${accs.length}`+(unbound?` · 未绑设备 ${unbound}（无法领每日积分，可先点「补绑可信设备」）`:'')+' · 每日积分由小浣熊上游发放，签到按钮用于领取当日额度。';
     }
     else if(p.name==='workbuddy') foot=`国内已签 ${cnSigned}/${cnAccs.length} · 国际已到账 ${intlDone}/${intlAccs.length}${intlUnverified?` · 已执行未见发放 ${intlUnverified}`:''}${punch?` · 待打卡 ${punch}`:''} · 「已到账」= 积分发放记录里能找到本次打卡触发的那笔；定时调度器每天自动执行，按钮用于立即补做。`;
     else if(p.name==='trae') foot=`国内已签 ${cnSigned}/${cnAccs.length} · 国际版没有签到接口，不计入分母；积分来自官方 entitlement 快照，签到用于领当日积分。`;
     else if(p.name==='codearts') foot=`已签 ${signed}/${accs.length} · ${p.codearts_backend==='workbuddy'?'当前走 WorkBuddy 原生出口，账号保活由网关定时触发':'走独立 CodeArts 引擎，签到按钮用于立即补做'}。`;
-    else if(p.name==='qoder') foot=`已签 ${signed}/${accs.length} · 定时 09:00 / 10:05 / 21:00 自动签到，按钮用于补做。`;
     else foot=`已签 ${signed}/${accs.length}`;
     const backend=p.codearts_backend==='workbuddy'?'workbuddy':'codearts2api';
     const groups=(AUTO_BUTTONS[p.name]||[]).map((g,gi)=>{
@@ -4664,9 +4624,6 @@ const DAILY_STEPS=[
   {label:'WorkBuddy · 猫猫旅行', kind:'task', action:'travel', platform:'workbuddy'},
   {label:'WorkBuddy · 连登奖励', kind:'task', action:'streak-bonus', platform:'workbuddy'},
   {label:'WorkBuddy · 夜猫子', kind:'task', action:'night', platform:'workbuddy'},
-  {label:'Qoder · 签到', kind:'checkin', platform:'qoder'},
-  {label:'Qoder · 领取全部福利', kind:'task', action:'run', platform:'qoder'},
-  {label:'Qoder · 猫猫旅行', kind:'task', action:'travel', platform:'qoder'},
   {label:'Trae · 签到', kind:'checkin', platform:'trae'},
   {label:'Trae · 领取 Pro 福利包', kind:'task', action:'travel', platform:'trae'},
   {label:'小浣熊 · 签到', kind:'checkin', platform:'raccoon'},
@@ -4755,7 +4712,7 @@ async function loadTasksStatus(){
   el.textContent='加载中…';
   const parts=[];
   let failed=false;
-  for(const p of ['workbuddy','qoder','trae']){
+  for(const p of ['workbuddy','trae']){
     try{
       const d=await api('/api/tasks/'+p);
       if(d.ok===false){ parts.push(`${PLATFORM_LABEL[p]}: ${errMsg(d)||'状态获取失败'}`); continue; }
@@ -4769,7 +4726,7 @@ async function loadTasksStatus(){
       parts.push(`${PLATFORM_LABEL[p]}: ${brief}`);
     }catch(e){failed=true;parts.push(`${PLATFORM_LABEL[p]}: 状态获取失败（${e.message}）`);viewFailure('auto',e);}
   }
-  el.textContent=parts.join('　|　')+'　|　千问办公: 上游自动';
+  el.textContent=parts.join('　|　');
   return !failed;
 }
 document.getElementById('btn-tasks-status').onclick=loadTasksStatus;
@@ -4862,7 +4819,7 @@ async function startLogin(platform,prefix){
     isVisible:()=>document.getElementById('view-add')?.classList.contains('active')
   });
 }
-for(const [platform,prefix] of [['workbuddy','wb'],['qoder','qoder'],['trae','trae'],['raccoon','raccoon']]){
+for(const [platform,prefix] of [['workbuddy','wb'],['trae','trae'],['raccoon','raccoon']]){
   document.getElementById(prefix+'-start').onclick=()=>startLogin(platform,prefix);
 }
 async function runQwenReimport(btn, st){
@@ -4886,7 +4843,8 @@ async function runQwenReimport(btn, st){
     if(st) st.textContent='导入结果未确认 · 请先刷新账号列表。';
   }finally{if(timer!==null)clearTimeout(timer);btn.disabled=false;}
 }
-document.getElementById('qw-reimport').onclick=function(){return runQwenReimport(this,document.getElementById('qw-status'));};
+const qwReimportBtn=document.getElementById('qw-reimport');
+if(qwReimportBtn) qwReimportBtn.onclick=function(){return runQwenReimport(this,document.getElementById('qw-status'));};
 /* 小浣熊：扫描本机客户端登录态 → 勾选 → 导入（凭证由引擎读取，不进网关） */
 async function runRaccoonScan(scan, st, host, importStatusEl, isVisible=()=>true){
   const key='raccoon/local-import';
@@ -4985,10 +4943,10 @@ async function loadPlatforms(){
         return `<tr data-leditor="${esc(p.name)}"><td colspan="4" style="padding:10px">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <b style="min-width:130px">${esc(PLATFORM_LABEL[p.name]||p.name)} 启动命令</b>
-            <input data-lcmd class="control" value="${esc(launchCommandText(launch.command))}" placeholder="如 cmd /c start-qoder-proxy.bat" style="flex:1;min-width:240px">
+            <input data-lcmd class="control" value="${esc(launchCommandText(launch.command))}" placeholder="如 cmd /c start-workbuddy.bat" style="flex:1;min-width:240px">
           </div>
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:6px">
-            <input data-lcwd class="control" value="${esc(launch.cwd||'')}" placeholder="工作目录，如 E:\\fascinating\\qoder2api-hub" style="flex:1;min-width:240px">
+            <input data-lcwd class="control" value="${esc(launch.cwd||'')}" placeholder="工作目录，如 E:\\fascinating\\workbuddy2api-hub" style="flex:1;min-width:240px">
             <button class="btn mini" data-lsave="${esc(p.name)}">保存</button>
             <button class="btn sec mini" data-lcancel="${esc(p.name)}">取消</button>
           </div>
@@ -5124,9 +5082,11 @@ async function loadSettings(){
   }catch(e){ return viewFailure('settings',e); }
   await loadPlatforms();
   loadGatewayUpdate();
-  return loadUpdates();
+  // 更新检测要访问 GitHub，慢且不影响平台状态：不阻塞切页，列表稍后自行填充。
+  loadUpdates();
+  return true;
 }
-/* 上游版本与更新：qoder/buddy 由网关直查 GitHub release tag；wb 走引擎 /updates */
+/* 上游版本与更新：workbuddy 走引擎 /updates；其余由网关直查 GitHub release tag */
 async function loadUpdates(force){
   const el=document.getElementById('updates-list');
   el.textContent='检查中…';

@@ -12,19 +12,6 @@
       "panel_password": "replace-with-your-engine-panel-password"
     },
     {
-      "name": "qoder",
-      "base_url": "http://127.0.0.1:8790",
-      "api_key": "",
-      "panel_password": "replace-with-your-engine-panel-password",
-      "repo": "shuishuipingan/qoder2api-hub"
-    },
-    {
-      "name": "qwenwork",
-      "base_url": "http://127.0.0.1:8792",
-      "api_key": "sk-cb-your-key",
-      "repo": "wicm84266964/Buddy2api"
-    },
-    {
       "name": "raccoon",
       "base_url": "http://127.0.0.1:7867",
       "api_key": "xhx-your-key",
@@ -75,12 +62,7 @@
   "favorite_models": [],
   "custom_multipliers": {},
   "auto_multipliers": {},
-  "qwenwork_reset_at": "",
-  "model_caps": {
-    "qwenwork/frontier-1": {
-      "vision": true
-    }
-  },
+  "model_caps": {},
   "automation_daily": {
     "enabled": true,
     "time": "09:00"

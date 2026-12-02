@@ -7,13 +7,12 @@
 | 平台 | 配置名称／模型前缀 | 默认上游地址 |
 |---|---|---|
 | WorkBuddy | `workbuddy` | `http://127.0.0.1:8788` |
-| Qoder | `qoder` | `http://127.0.0.1:8790` |
-| 千问办公（Buddy2api） | `qwenwork` | `http://127.0.0.1:8792` |
 | 小浣熊（xhx2api） | `raccoon` | `http://127.0.0.1:7867` |
 | Trae | `trae` | `http://127.0.0.1:8791` |
+| 码道 CodeArts（WorkBuddy 出口） | `codearts` | `http://127.0.0.1:8788` |
 
 ```text
-本地 WorkBuddy / Qoder / Buddy2api / xhx2api / Trae 引擎
+本地 WorkBuddy / xhx2api / Trae 引擎
                          │
                   Gateway Hub :8787
                          │
@@ -40,8 +39,6 @@
 不需要的平台可从配置删除，或在设置页停用。上游参考：
 
 - WorkBuddy：按引擎分发渠道自行部署。
-- Qoder：[shuishuipingan/qoder2api-hub](https://github.com/shuishuipingan/qoder2api-hub)。
-- Buddy2api：[wicm84266964/Buddy2api](https://github.com/wicm84266964/Buddy2api)，使用 qwenwork 渠道。
 - 小浣熊：[rsfree/xhx2api](https://github.com/rsfree/xhx2api)。
 - Trae：[shuishuipingan/trae2api-hub](https://github.com/shuishuipingan/trae2api-hub)。
 
@@ -139,22 +136,6 @@ ingress:
 
 数组形式直接执行；字符串形式通过系统 shell 执行，只应使用自己信任的本机命令。平台启用状态会持久化；重启网关不会自动停止或拉起所有外部引擎。
 
-### 千问办公
-
-Buddy2api 放在网关同级的 `../Buddy2api` 时：
-
-```bat
-start-buddy2api.bat
-```
-
-其它位置：
-
-```bat
-start-buddy2api.bat 8792 D:\engines\Buddy2api
-```
-
-脚本使用引擎自己的 `.venv\Scripts\python.exe`，检查 `wasmtime`，并清空启动进程中的 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`。若访问千问必须经过代理，需自行调整脚本；它不会修改系统代理设置。
-
 ### 小浣熊
 
 部署 xhx2api 后手动运行示例：
@@ -181,7 +162,7 @@ python trae_proxy.py --port 8791
 
 浏览器打开 <http://127.0.0.1:8791/> 完成账号登录并配置面板密码。将引擎 API Key 和面板密码分别填写到网关的 `api_key` 和 `panel_password`。
 
-- `QODER_DISABLE=1` 用来关闭 Trae 引擎内置的 Qoder 通道，避免与独立 Qoder 引擎重复。
+- `QODER_DISABLE=1` 用来关闭 Trae 引擎内置的 Qoder 通道。
 - 上游引擎会读取代理环境变量。若系统残留已停止的本机代理，可在 `launch.env` 中清空三个代理变量并设置合适的 `NO_PROXY`；示例不代表当前机器已完成配置。
 - Trae 的 `reasoning_effort_level` 转换由 Trae 引擎按目录处理，网关本身只透传请求。
 - 逐请求扣费估值依赖上游明确记录 `credit_reported=true`；引擎未提供该字段时，网关改用 entitlement 累计实扣计数器 `consumed_amount` 的区间增量（每 5 分钟主动刷新一次积分以推进采样），并在样本不足时如实显示待测。上游兼容要求见 [扣费与额度预估](docs/billing.md)。
@@ -196,7 +177,7 @@ python trae_proxy.py --port 8791
 
 同平台模型通常共享余额，各行是“全部余额用于该模型”的不同情景，**不能相加**。模型倍率不等同于绝对单价；参考货币成本不替代实际积分。样本不足、余额不全或账单无法匹配时显示“待测”。
 
-WorkBuddy/Qoder/小浣熊共用同模型「Σ实扣 ÷ Σtoken」的加权算法和样本门槛；小浣熊先将账单唯一关联到请求，未关联记录不参与计价。千问办公用钱包均价校准短样本相对价，Trae 优先用明确报告的扣费、否则用 entitlement 累计实扣计数器 `consumed_amount` 的区间增量（与 WorkBuddy 同口径）锚定平台均价。当前不会按思考档位分别标价，样本成本不代表固定官方报价。详细来源、样本门槛和限制见 [扣费与额度预估](docs/billing.md)。
+WorkBuddy/小浣熊共用同模型「Σ实扣 ÷ Σtoken」的加权算法和样本门槛；小浣熊先将账单唯一关联到请求，未关联记录不参与计价。Trae 优先用明确报告的扣费、否则用 entitlement 累计实扣计数器 `consumed_amount` 的区间增量（与 WorkBuddy 同口径）锚定平台均价。当前不会按思考档位分别标价，样本成本不代表固定官方报价。详细来源、样本门槛和限制见 [扣费与额度预估](docs/billing.md)。
 
 ## 配置说明
 
@@ -209,7 +190,7 @@ WorkBuddy/Qoder/小浣熊共用同模型「Σ实扣 ÷ Σtoken」的加权算法
 | `upstreams[].headers` | 可选固定请求头；CodeArts 切 WorkBuddy 时必须带 `{"X-Realm":"codearts"}` |
 | `upstreams[].codearts_backend` | 仅 `codearts` 使用；`workbuddy` = 走 WorkBuddy 原生 CodeArts 出口，缺省 = 旧 codearts2api |
 | `upstreams[].launch` | 可选启动命令、工作目录、等待超时及环境变量；不保存账号凭据 |
-| `disabled_platforms` | 停用平台数组，如 `["qoder"]`；设置页维护 |
+| `disabled_platforms` | 停用平台数组，如 `["trae"]`；设置页维护 |
 | `hidden_models` | 隐藏模型的 `平台/模型` 全名 |
 | `favorite_models` | 收藏模型的 `平台/模型` 全名 |
 | `hide_pro_locked` | WorkBuddy 没有对应会员账号时隐藏会员专属模型，默认 true |
@@ -217,8 +198,7 @@ WorkBuddy/Qoder/小浣熊共用同模型「Σ实扣 ÷ Σtoken」的加权算法
 | `wb_update_mirror` | 可选 WorkBuddy 社区镜像 release 参照；不保证与官方分发同步 |
 | `custom_multipliers` | 手工展示倍率；不能据此假设绝对计费单价 |
 | `auto_multipliers` | 历史兼容字段，不再自动标定价格 |
-| `model_caps` | 已验证能力补充，例如 `{"qwenwork/qwen4-max":{"vision":true}}` |
-| `qwenwork_reset_at` | 可选千问企业配额重置日期；由用户提供，不代表官方接口返回 |
+| `model_caps` | 已验证能力补充，例如 `{"workbuddy/glm-5.4":{"vision":true}}` |
 
 > CodeArts 切到 WorkBuddy 原生出口时，`codearts` 上游的 `base_url`/`api_key`/`panel_password` 指向 WorkBuddy，并设置 `codearts_backend=workbuddy`、`headers={"X-Realm":"codearts"}`。**同一个 CodeArts 账号的 refresh_token 只能由一个客户端持有**：切换后不要再启动 codearts2api，也不要再运行 `codearts_credit_sync.py` 去刷新旧 auths，否则会把 WorkBuddy 的 token 顶掉。旧引擎保留仅作回滚，回滚时恢复 `config.json` 并重新登录。
 
@@ -329,7 +309,6 @@ gateway_update.py         官方正式版检测、预检、快进部署与回滚
 dashboard.html            单文件看板（无构建步骤）
 config.example.json       无可用凭据的配置示例
 run-router.bat            Windows 网关后台启动
-start-buddy2api.bat        千问引擎启动辅助
 update.bat / update.ps1   Windows 更新辅助（旧版手动路径）
 audit_platform.py         只读在线巡检
 test_regressions.py        离线回归与看板合成测试

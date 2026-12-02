@@ -2,7 +2,7 @@
 """gateway-hub 聚合控制台：多平台 2api 网关的统一入口 + wb 风格看板。
 
 设计原则：
-- 纯标准库，无第三方依赖，与上游各引擎（workbuddy2api-hub / qoder2api-hub / Buddy2api）解耦。
+- 纯标准库，无第三方依赖，与上游各引擎（workbuddy2api-hub / xhx2api / trae2api-hub）解耦。
 - 上游各自的账号池、签到调度、看板都留在各自引擎里；这里做协议汇聚、按模型路由，
   并通过各引擎的面板 API 聚合展示账号池 / 积分 / 签到状态。
 - 一个对外 API Key；模型名支持 `平台/模型` 精确指定，裸模型名在全网关唯一时可直接用。
@@ -1158,9 +1158,6 @@ _AUTOMATION_STEP_SPECS = (
     ("workbuddy.tasks.travel", "WorkBuddy · 猫猫旅行", "task", "workbuddy", "travel"),
     ("workbuddy.tasks.streak", "WorkBuddy · 连登奖励", "task", "workbuddy", "streak-bonus"),
     ("workbuddy.tasks.night", "WorkBuddy · 夜猫子", "task", "workbuddy", "night"),
-    ("qoder.checkin", "Qoder · 签到", "checkin", "qoder", ""),
-    ("qoder.tasks.run", "Qoder · 领取全部福利", "task", "qoder", "run"),
-    ("qoder.tasks.travel", "Qoder · 猫猫旅行", "task", "qoder", "travel"),
     ("trae.checkin", "Trae · 签到", "checkin", "trae", ""),
     ("trae.tasks.travel", "Trae · 领取 Pro 福利包", "task", "trae", "travel"),
     ("raccoon.checkin", "小浣熊 · 签到", "checkin", "raccoon", ""),
@@ -1187,11 +1184,6 @@ def _automation_plan():
                       "dynamic": dynamic,
                       "note": "执行前会按账号/上游状态再次判断" if dynamic else
                               "提交后由引擎调度器异步完成"})
-    # 千问办公没有签到动作，但必须在预览中显式出现，避免用户误以为漏跑。
-    steps.insert(9, {"step_id": "qwenwork.auto-credit", "label": "千问办公 · 上游自动发放",
-                      "kind": "skip", "platform": "qwenwork", "action": "",
-                      "supported": False, "skip_reason": "每日积分由上游自动发放",
-                      "dynamic": False, "note": "不会调用签到接口"})
     version = hashlib.sha256(json.dumps(
         [(s["step_id"], s["supported"], s["skip_reason"]) for s in steps],
         ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]

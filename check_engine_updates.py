@@ -74,40 +74,8 @@ SPECS = [
         "update": "引擎内 /update/apply（整树覆盖式复制，不查 git status）",
         "patch_note": "SOLO 通道透传缓存/积分字段 + SOLO 分组/风控/配额（2 个未推送提交）",
     },
-    {
-        "name": "qoder2api-hub",
-        "dir": BASE / "qoder2api-hub",
-        "repo": "shuishuipingan/qoder2api-hub",
-        "kind": "const",
-        "file": "qoder_proxy.py",
-        "pattern": r'^VERSION\s*=\s*"([^"]+)"',
-        "update": "引擎内 /update/apply（不看 git 状态，直接覆盖 .py）",
-        "patch_note": "签到窗口 10:00 边界 + 账号级并发 inflight/concurrencyLimit + "
-                      "scheduler status() 重算 next_run_time",
-    },
-    {
-        "name": "Buddy2api",
-        "dir": BASE / "Buddy2api",
-        "repo": "wicm84266964/Buddy2api",
-        "kind": "const",
-        "file": "version.py",
-        "pattern": r'^VERSION\s*=\s*"([^"]+)"',
-        "update": "引擎内 self_update（工作区脏时会拒绝，这是保护）",
-        "patch_note": "qwenwork provider 工具调用支持（chat.py +253/-115）+ store/token/database",
-    },
-    # codearts2api 已于 2026-11-29 停用：CodeArts 改走 WorkBuddy 原生出口。
-    # 旧目录仅保留作回滚，不再检查/更新，避免误启动后抢 refresh_token。
-    {
-        "name": "qwenwork2api",
-        "dir": BASE / "qwenwork2api",
-        # 原仓库 Alphaxiaoteng/qwenwork2api 已 301 迁移到 AlphaFDE/qwenwork2api
-        "repo": "AlphaFDE/qwenwork2api",
-        "kind": "const",
-        "file": "main.py",
-        "pattern": r'"version":\s*"([\d.]+)"',
-        "update": "无更新机制（且未接入网关，qwenwork 平台指向 Buddy2api）",
-        "patch_note": "",
-    },
+    # qoder2api-hub / Buddy2api(qwenwork) / qwenwork2api 已于 2026-12-02 从网关移除，
+    # 不再检查或更新；目录保留仅作回滚。
 ]
 
 

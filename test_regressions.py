@@ -3401,8 +3401,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(code, 200)
         planned = {step["step_id"]: step for step in plan["steps"]}
         self.assertFalse(planned["trae.checkin"]["supported"])
-        self.assertEqual(planned["qwenwork.auto-credit"]["kind"], "skip")
-        selected = ["workbuddy.checkin", "workbuddy.scheduler", "qwenwork.auto-credit"]
+        self.assertNotIn("qwenwork.auto-credit", planned)
+        selected = ["workbuddy.checkin", "workbuddy.scheduler"]
         body = {"idempotency_key": "offline", "plan_version": plan["version"], "steps": selected}
         self.assertEqual(handler(dict(body, plan_version="stale"))._api_automation_job_post()[0], 409)
         self.assertEqual(handler(dict(body, steps=[]))._api_automation_job_post()[0], 400)
