@@ -621,6 +621,13 @@ class GatewayTests(unittest.TestCase):
                              'credits': {'checkin': {'today_checked_in': False}}})
         self.assertFalse(pending['checked_in'])
         self.assertTrue(pending['can_checkin'])
+        # 余额快照可能停在签到前；lastCheckin 是今天就必须算已签，
+        # 与引擎 can_checkin() 的日期闸门保持一致。
+        signed_by_time = normalize({'uid': 'u2b', 'realm': 'cn', 'enabled': True,
+                                    'lastCheckin': today + ' 09:00:00',
+                                    'credits': {'checkin': {'today_checked_in': False}}})
+        self.assertTrue(signed_by_time['checked_in'])
+        self.assertFalse(signed_by_time['can_checkin'])
         # 国际版没有签到动作：即使未签到也不显示「待签」
         intl = normalize({'uid': 'u3', 'realm': 'intl', 'enabled': True,
                           'canCheckin': True, 'canDailyChat': True,

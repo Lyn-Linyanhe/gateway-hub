@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 修复
+
+- WorkBuddy 签到状态改为 `credits.checkin.today_checked_in` 与 `lastCheckin` 的并集：余额快照停在签到前时，已签到账号不再一直显示「待签」；`can_checkin` 随之按「今天还能不能签」重算，与引擎 `can_checkin()` 的日期闸门一致。
+
 ## v1.13.0 · 2026-12-02
 
 ### 移除 qoder / qwenwork 平台

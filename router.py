@@ -3067,9 +3067,13 @@ def normalize_wb(a):
     # 国际版「今天打过没有」以引擎的 lastDailyChat 为准。日期比较必须放在服务端：
     # 浏览器时区与引擎不一致时，前端自己比会一直显示「待打卡」。
     last_dc = str(a.get("lastDailyChat") or "")
+    last_ci = str(a.get("lastCheckin") or "")
     today = time.strftime("%Y-%m-%d")
     enabled = bool(a.get("enabled", True)) and not a.get("accountBanned")
-    checked_in = bool(ck.get("today_checked_in"))
+    # credits.checkin 是拉余额时附带的快照，刷新间隔内可能还是签到前的旧值；
+    # 引擎自己的 can_checkin() 以 lastCheckin 日期为准。这里取两者的并集，
+    # 否则 09:00 已签到、但余额快照停在 04:00 的号会一直被列为「待签」。
+    checked_in = bool(ck.get("today_checked_in")) or last_ci.startswith(today)
     realm = a.get("realm")
     return {
         "uid": a.get("uid"),
