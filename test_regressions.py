@@ -73,7 +73,7 @@ class GatewayTests(unittest.TestCase):
         self.ns = isolated(ROOT / "router.py", {
             "_rewrite_sse_model", "_rewrite_sse_chunks", "forward", "_action_status", "Handler",
             "_num", "_known_num", "_checkin_tally", "_wb_route_realm", "_wb_usable_realms",
-            "estimate_snapshot", "_credit_rate", "_wallet_rate", "_split_free_rows",
+            "estimate_snapshot", "_estimate_model_entry", "_credit_rate", "_wallet_rate", "_split_free_rows",
             "_read_wallet_history", "_estimate_public_model", "_qwen_sample",
             "_row_multiplier", "normalize_wb", "normalize_qoder", "_wb_account_realms",
             "_wb_pool_fetch", "_wb_dual_prefer", "normalize_raccoon", "_shanghai_today",
@@ -478,6 +478,46 @@ class GatewayTests(unittest.TestCase):
         paid, free=self.ns['_split_free_rows'](
             [{'total_tokens':10,'credit':None},{'total_tokens':10,'credit':0}])
         self.assertEqual((len(paid),len(free)),(0,1))
+
+    def test_dual_realm_model_splits_into_two_rows(self):
+        """双区同名模型按区各出一行：单价与余额不能跨区混用。"""
+        now=time.time()
+        rows=[
+            # 国内：正常扣费。
+            {'created_at':now-40,'model':'ds','total_tokens':1000,'credit':1,'realm':'cn'},
+            {'created_at':now-30,'model':'ds','total_tokens':1000,'credit':1,'realm':'cn'},
+            {'created_at':now-20,'model':'ds','total_tokens':1000,'credit':2,'realm':'cn'},
+            # 国际：限免期，0 积分。
+            {'created_at':now-10,'model':'ds','total_tokens':9000,'credit':0,'realm':'intl'},
+        ]
+        scope=self.ns
+        scope.update(
+            _estimate_lock=threading.Lock(), _estimate_cache={'data':None},
+            ESTIMATE_TTL=120,
+            CONFIG={'upstreams':[{'name':'workbuddy'}]},
+            public_catalog=lambda: [{'platform':'workbuddy','public':'ds',
+                                     'upstream':'ds','row':{}}],
+            platform_status=lambda _: {'health':True,'accounts':[
+                {'enabled':True,'remain':100,'realm':'cn'},
+                {'enabled':True,'remain':50,'realm':'intl'}]},
+            _estimate_rows=lambda _: list(rows),
+            _estimate_at=lambda r:r['created_at'],
+            _model_hidden=lambda *_:False,
+            _wb_usable_realms=lambda _:['cn','intl'])
+        models=scope['estimate_snapshot'](True)['platforms'][0]['models']
+        by={m['model']:m for m in models}
+        cn, intl = by['ds（国内）'], by['ds（国际）']
+        self.assertEqual(cn['rate_per_mtok'],round(4/3000*1_000_000,4))
+        self.assertEqual(cn['model_balance'],100.0)
+        self.assertEqual(cn['balance_scope'],'仅国内')
+        self.assertIsNotNone(cn['est_tokens'])
+        # 国际只有限免样本：没有单价，余额 50 也出不了预测。
+        self.assertIsNone(intl['rate_per_mtok'])
+        self.assertEqual(intl['model_balance'],50.0)
+        self.assertEqual(intl['balance_scope'],'仅国际')
+        self.assertIsNone(intl['est_tokens'])
+        self.assertEqual(intl['free_tokens'],9000)
+        self.assertIn('限免',intl['note'])
 
     def test_qwen_model_without_sample_price_is_unknown(self):
         now=time.time()
@@ -969,7 +1009,8 @@ class GatewayTests(unittest.TestCase):
 
     def test_trae_estimate_keeps_model_rates_unknown(self):
         """Trae 官方消费倍率只用于展示；没有逐请求实扣就保持待测。"""
-        scope = isolated(ROOT / 'router.py', {'estimate_snapshot', '_trae_consumption_rate',
+        scope = isolated(ROOT / 'router.py', {'estimate_snapshot', '_estimate_model_entry',
+                                              '_trae_consumption_rate',
                                               '_trae_spend_rate',
                                               '_wallet_rate', '_credit_rate',
                                               '_estimate_public_model', '_estimate_at',

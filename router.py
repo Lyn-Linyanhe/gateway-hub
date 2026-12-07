@@ -5168,6 +5168,97 @@ PLATFORM_BALANCE_UNIT = {
 ESTIMATE_EXCLUDED = set()
 
 
+def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
+                          now=None, catalog=None, qwen_anchor=None,
+                          raccoon_seen=None):
+    """单个模型（或双区模型的单区）的单价与余量估算。
+
+    抽成独立函数是因为双区同名模型要按区各算一份：同一个 id 在国内和国际
+    是两个出口，单价、余额、限免状态都可能不同。
+    """
+    now = float(now if now is not None else time.time())
+    raccoon_seen = raccoon_seen or {}
+    if name == "trae":
+        mrate, msamples, mtokens = _credit_rate(
+            [r for r in mrows if not r.get("usage_missing")
+             and r.get("credit_reported") is True])
+        mfree = []
+    else:
+        # 限免请求（credit=0）只用于标注，不进单价分母。
+        mpaid, mfree = _split_free_rows(mrows)
+        mrate, msamples, mtokens = _credit_rate(mpaid)
+    free_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                          for r in mfree))
+    mfirst = min((_estimate_at(r) for r in mrows if _estimate_at(r)), default=0.0)
+    mhours = round(max(0.0, (now - mfirst) / 3600), 1) if mfirst else None
+    rate = None
+    source = "unknown"
+    samples = 0
+    sample_tokens = 0
+    sample_hours = None
+    note = "样本不足，暂不估算"
+    if name == "raccoon" and raccoon_seen.get(public):
+        # 有请求但没配上账单：账单按账号只取最近 200 条，模型近期没被
+        # 调用时两者时间窗不重叠。如实说明，别让人以为是引擎坏了。
+        note = ("有 %d 条请求但未配上账单（账单只取最近 200 条，"
+                "该模型近期未调用），暂不估算" % raccoon_seen[public])
+    if name == "qwenwork":
+        spec = _qwen_sample(public, public)
+        if spec and qwen_anchor is not None:
+            rate = spec["miss_per_ktok"] * 1000 * qwen_anchor  # 分/Mtok
+            source = "anchored"
+            samples = len(mrows)
+            sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                                    for r in mrows))
+            sample_hours = mhours
+            note = (f"短样本相对价 × 钱包实测均价锚定"
+                    f"（k={qwen_anchor:.2f}）")
+        elif spec:
+            samples = len(mrows)
+            sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                                    for r in mrows))
+            sample_hours = mhours
+            note = "钱包样本不足，无法锚定"
+        else:
+            note = "该模型无短样本价，暂不估算"
+    elif mrate is not None:
+        rate = mrate
+        source = "measured"
+        samples = msamples
+        sample_tokens = int(mtokens)
+        sample_hours = mhours
+        note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
+    if free_tokens > 0:
+        # 限免请求不计价，但必须让人知道预测是「按收费期单价」算的；
+        # 活动结束后同样的余额能跑的 token 会变少。
+        free_rows = len(mfree)
+        if rate is not None:
+            note += ("；另有 %d 条限免请求（%d token）按 0 积分，"
+                     "未计入单价" % (free_rows, free_tokens))
+        else:
+            note = ("最近 %d 条请求都是限免（%d token，0 积分），"
+                    "收费期单价待测" % (free_rows, free_tokens))
+    est = None
+    if model_balance is None:
+        note = "余额待测，暂不估算"
+    elif rate is not None:
+        est = int(model_balance / rate * 1_000_000)
+    return {
+        "model": label,
+        "rate_per_mtok": (round(rate, 4) if rate is not None else None),
+        "rate_source": source,
+        "samples": samples,
+        "sample_tokens": sample_tokens,
+        "sample_hours": sample_hours,
+        "est_tokens": est,
+        "model_balance": (round(model_balance, 2)
+                          if model_balance is not None else None),
+        "balance_scope": scope,
+        "note": note,
+        "free_tokens": free_tokens,
+    }
+
+
 def estimate_snapshot(force=False):
     """额度预估：每个平台、每个模型分别按实测有效单价（分/Mtok）估算。
 
@@ -5382,85 +5473,27 @@ def estimate_snapshot(force=False):
                          ("仅国际" if realms == ["intl"] else "仅国内") if realms
                          else "无已知可用区域")
             mrows = by_model.get(public) or []
-            if name == "trae":
-                mrate, msamples, mtokens = _credit_rate(
-                    [r for r in mrows if not r.get("usage_missing")
-                     and r.get("credit_reported") is True])
-                mfree = []
+            # 双区同名模型必须按区拆开算：同一个 id 在国内和国际是两个出口，
+            # 单价、余额、限免状态都可能不同。合成一行会出现「用国内单价乘
+            # 双区余额」——国际版限免期间那部分余额根本不按这个价消耗。
+            variants = []
+            if name == "workbuddy" and len(realms) > 1:
+                for realm in realms:
+                    sub = [r for r in mrows if r.get("realm") == realm]
+                    variants.append((
+                        "%s（%s）" % (public, "国内" if realm == "cn" else "国际"),
+                        sub,
+                        realm_balances.get(realm),
+                        "仅国内" if realm == "cn" else "仅国际",
+                    ))
             else:
-                # 限免请求（credit=0）只用于标注，不进单价分母。
-                mpaid, mfree = _split_free_rows(mrows)
-                mrate, msamples, mtokens = _credit_rate(mpaid)
-            free_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                  for r in mfree))
-            mfirst = min((_estimate_at(r) for r in mrows if _estimate_at(r)), default=0.0)
-            mhours = round(max(0.0, (now - mfirst) / 3600), 1) if mfirst else None
-            rate = None
-            source = "unknown"
-            samples = 0
-            sample_tokens = 0
-            sample_hours = None
-            note = "样本不足，暂不估算"
-            if name == "raccoon" and raccoon_seen.get(public):
-                # 有请求但没配上账单：账单按账号只取最近 200 条，模型近期没被
-                # 调用时两者时间窗不重叠。如实说明，别让人以为是引擎坏了。
-                note = ("有 %d 条请求但未配上账单（账单只取最近 200 条，"
-                        "该模型近期未调用），暂不估算" % raccoon_seen[public])
-            if name == "qwenwork":
-                spec = _qwen_sample(entry["upstream"], public)
-                if spec and qwen_anchor is not None:
-                    rate = spec["miss_per_ktok"] * 1000 * qwen_anchor  # 分/Mtok
-                    source = "anchored"
-                    samples = len(mrows)
-                    sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                            for r in mrows))
-                    sample_hours = mhours
-                    note = (f"短样本相对价 × 钱包实测均价锚定"
-                            f"（k={qwen_anchor:.2f}）")
-                elif spec:
-                    samples = len(mrows)
-                    sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                            for r in mrows))
-                    sample_hours = mhours
-                    note = "钱包样本不足，无法锚定"
-                else:
-                    note = "该模型无短样本价，暂不估算"
-            elif mrate is not None:
-                rate = mrate
-                source = "measured"
-                samples = msamples
-                sample_tokens = int(mtokens)
-                sample_hours = mhours
-                note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
-            if free_tokens > 0:
-                # 限免请求不计价，但必须让人知道预测是「按收费期单价」算的；
-                # 活动结束后同样的余额能跑的 token 会变少。
-                free_rows = len(mfree)
-                if rate is not None:
-                    note += ("；另有 %d 条限免请求（%d token）按 0 积分，"
-                             "未计入单价" % (free_rows, free_tokens))
-                else:
-                    note = ("最近 %d 条请求都是限免（%d token，0 积分），"
-                            "收费期单价待测" % (free_rows, free_tokens))
-            est = None
-            if model_balance is None:
-                note = "余额待测，暂不估算"
-            elif rate is not None:
-                est = int(model_balance / rate * 1_000_000)
-            models.append({
-                "model": public,
-                "rate_per_mtok": (round(rate, 4) if rate is not None else None),
-                "rate_source": source,
-                "samples": samples,
-                "sample_tokens": sample_tokens,
-                "sample_hours": sample_hours,
-                "est_tokens": est,
-                "model_balance": (round(model_balance, 2)
-                                  if model_balance is not None else None),
-                "balance_scope": scope,
-                "note": note,
-                "free_tokens": free_tokens,
-            })
+                variants.append((public, mrows, model_balance, scope))
+            for label, vrows, vbalance, vscope in variants:
+                entry_model = _estimate_model_entry(
+                    name, public, label, vrows, vbalance, vscope,
+                    now=now, catalog=catalog, qwen_anchor=qwen_anchor,
+                    raccoon_seen=raccoon_seen)
+                models.append(entry_model)
         if name in ("raccoon", "trae") and platform_rate is not None and not any(
                 m["rate_per_mtok"] is not None for m in models):
             # 逐模型都拿不到实扣时，补一个平台均价行：回答「这些余额还能跑
