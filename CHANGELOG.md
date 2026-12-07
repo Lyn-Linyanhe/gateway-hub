@@ -5,7 +5,7 @@
 ### 修复
 
 - 小浣熊余量评估不再因 xhx2api 重启而退化成「样本不足」：`/panel/api/requests` 只读内存环形缓冲（重启即空），网关现在同时读取 xhx2api 按日归档的 `data/requests/requests-*.jsonl`，合并去重后再与积分账单/请求关联表匹配。归档目录优先取 upstream 的 `request_archive`，否则从其 `-config` 的 `state_file` 推导。
-- 小浣熊单模型没有逐请求账单时，改用目录里的官方 credits 倍率从平台实测均价锚定（如 qwen4-max x0.75、deepseek x0.25、kimi x1），不再整列显示「样本不足」；有唯一账单关联的模型仍优先使用实测值。
+- 官方 credits / consumption_rate 倍率只保留在模型页展示，不再参与额度预估：上游没有把倍率的计费方案讲清楚，拿它乘平台均价属于推算，已从 Trae 与小浣熊的模型单价估计中移除；模型单价只认逐请求实扣，拿不到就保持「样本不足 / 待测」。
 - 请求日志与归档都不可用时，平台均价回退到 `/panel/api/points` 的 `spent_7d` ÷ `/panel/api/usage` 近 7 日 token；只做平台级兜底，不按模型编造拆分。
 
 ## v1.13.1 · 2026-12-05

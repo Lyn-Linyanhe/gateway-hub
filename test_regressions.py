@@ -936,8 +936,8 @@ class GatewayTests(unittest.TestCase):
         self.assertIsNone(lookup(catalog, 'other'))
         self.assertIsNone(lookup(catalog, 'missing'))
 
-    def test_trae_estimate_anchors_by_official_rate(self):
-        """Trae 无逐请求扣费时，用官方倍率 × 平台实测均价锚定出单价。"""
+    def test_trae_estimate_keeps_model_rates_unknown(self):
+        """Trae 官方消费倍率只用于展示；没有逐请求实扣就保持待测。"""
         scope = isolated(ROOT / 'router.py', {'estimate_snapshot', '_trae_consumption_rate',
                                               '_trae_spend_rate',
                                               '_wallet_rate', '_credit_rate',
@@ -979,12 +979,11 @@ class GatewayTests(unittest.TestCase):
         self.assertAlmostEqual(platform['rate_per_mtok'], 10 / 100_000 * 1_000_000, places=4)
         models = {m['model']: m for m in platform['models']}
         flash, kimi = models['Flash'], models['Kimi']
-        self.assertEqual(flash['rate_source'], 'anchored')
-        self.assertEqual(kimi['rate_source'], 'anchored')
-        # 官方倍率 1.83 / 0.06 ≈ 30.5，模型间相对关系必须保留
-        self.assertAlmostEqual(kimi['rate_per_mtok'] / flash['rate_per_mtok'],
-                               1.83 / 0.06, places=4)
-        self.assertIsNotNone(flash['est_tokens'])
+        for model in (flash, kimi):
+            self.assertIsNone(model['rate_per_mtok'])
+            self.assertEqual(model['rate_source'], 'unknown')
+            self.assertIsNone(model['est_tokens'])
+            self.assertIn('样本不足', model['note'])
 
     def test_trae_multiplier(self):
         self.assertEqual(self.ns['_row_multiplier']('trae', {'consumption_rate': 0.78}),
@@ -1185,8 +1184,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(model['sample_tokens'],3000)
         self.assertEqual(model['rate_source'],'measured')
 
-    def test_raccoon_models_anchor_official_credits_rates(self):
-        """没有逐请求账单的模型，用目录 credits 从实测平台均价锚定。"""
+    def test_raccoon_models_without_bills_stay_unknown(self):
+        """官方 credits 倍率只用于展示，不参与模型单价推算。"""
         now=time.time()
         rows=[
             {'created_at':now-30,'model':'sn-qwen4-max',
@@ -1208,16 +1207,15 @@ class GatewayTests(unittest.TestCase):
                                rows,platform='raccoon',catalog=catalog)
         by={m['model']:m for m in platform['models']}
         measured=4/3000*1_000_000
-        base=measured/0.75
         self.assertEqual(platform['rate_per_mtok'],round(measured,4))
         self.assertEqual(platform['samples'],3)
         self.assertEqual(by['sn-qwen4-max']['rate_source'],'measured')
         self.assertEqual(by['sn-qwen4-max']['rate_per_mtok'],round(measured,4))
-        self.assertEqual(by['sn-deepseek-v4-1-flash-1017']['rate_source'],'anchored')
-        self.assertEqual(by['sn-deepseek-v4-1-flash-1017']['rate_per_mtok'],
-                         round(base*0.25,4))
-        self.assertEqual(by['sn-kimi-k3-1-pro']['rate_source'],'anchored')
-        self.assertEqual(by['sn-kimi-k3-1-pro']['rate_per_mtok'],round(base,4))
+        for model in ('sn-deepseek-v4-1-flash-1017','sn-kimi-k3-1-pro'):
+            self.assertIsNone(by[model]['rate_per_mtok'])
+            self.assertEqual(by[model]['rate_source'],'unknown')
+            self.assertIsNone(by[model]['est_tokens'])
+            self.assertIn('样本不足',by[model]['note'])
 
     def test_raccoon_aggregate_rate_uses_spent_and_recent_tokens(self):
         now=time.time()

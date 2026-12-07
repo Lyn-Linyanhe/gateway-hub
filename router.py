@@ -5329,52 +5329,10 @@ def estimate_snapshot(force=False):
             if priced_tokens > 0 and weighted > 0:
                 qwen_anchor = platform_rate / (weighted / priced_tokens)
 
-        # Trae：没有逐请求扣费，也没有「短样本相对价」。用官方 consumption_rate
-        # 作为模型间相对倍率，把累计实扣计数器反推的平台均价按 token 加权缩放到
-        # 各模型。
-        trae_anchor = None
-        if name == "trae" and platform_rate is not None:
-            weighted = 0.0
-            priced_tokens = 0.0
-            for model_name, model_rows in by_model.items():
-                factor = _trae_consumption_rate(catalog, model_name)
-                if factor is None:
-                    continue
-                tokens = sum(_num(r.get("total_tokens") or r.get("total"))
-                             for r in model_rows)
-                if tokens <= 0:
-                    continue
-                weighted += factor * tokens
-                priced_tokens += tokens
-            if priced_tokens > 0 and weighted > 0:
-                trae_anchor = platform_rate / (weighted / priced_tokens)
-
-        # 小浣熊：目录里的 credits 是官方模型倍率（x0.75 / x0.25 / x1）。
-        # 平台均价由唯一关联账单实测；其余模型没有逐请求账单时，用官方倍率
-        # 从实测均价锚定，既保留模型价差，又不给一个脱离实扣的假单价。
-        raccoon_anchor = None
-        if name == "raccoon" and platform_rate is not None:
-            factors = {}
-            for entry in catalog:
-                if entry["platform"] != "raccoon":
-                    continue
-                mult = _row_multiplier("raccoon", entry.get("row") or {})
-                if mult and mult.get("factor") is not None:
-                    factors[entry["public"]] = float(mult["factor"])
-            weighted = 0.0
-            priced_tokens = 0.0
-            for model_name, model_rows in by_model.items():
-                factor = factors.get(model_name)
-                if factor is None or factor <= 0:
-                    continue
-                tokens = sum(_num(r.get("total_tokens") or r.get("total"))
-                             for r in model_rows)
-                if tokens <= 0:
-                    continue
-                weighted += factor * tokens
-                priced_tokens += tokens
-            if priced_tokens > 0 and weighted > 0:
-                raccoon_anchor = platform_rate / (weighted / priced_tokens)
+        # Trae / 小浣熊的官方 credits / consumption_rate 只用于模型页展示，
+        # **不参与额度预估**：上游从未把倍率的计费方案讲清楚，拿它乘平台均价
+        # 会给出一份看起来精确、实际无从核对的模型单价。模型单价只认逐请求
+        # 实扣；拿不到就显示「样本不足」，平台级均价单独保留。
 
         models = []
         for entry in catalog:
@@ -5429,71 +5387,6 @@ def estimate_snapshot(force=False):
                     note = "钱包样本不足，无法锚定"
                 else:
                     note = "该模型无短样本价，暂不估算"
-            elif name == "trae":
-                if mrate is not None:
-                    # 上游若真给了逐请求扣费，实测优先，不用倍率推测。
-                    rate = mrate
-                    source = "measured"
-                    samples = msamples
-                    sample_tokens = int(mtokens)
-                    sample_hours = mhours
-                    note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
-                else:
-                    # 官方 consumption_rate（信用消费倍率）× 平台实测均价锚定系数
-                    # → 分/Mtok。锚定系数来自累计实扣计数器，与 WB 同口径。
-                    factor = _trae_consumption_rate(catalog, entry["upstream"])
-                    if factor is not None and trae_anchor is not None:
-                        rate = factor * trae_anchor
-                        source = "anchored"
-                        samples = len(mrows)
-                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                                for r in mrows))
-                        sample_hours = mhours
-                        note = (f"官方倍率 x{factor} × 平台实测均价锚定"
-                                f"（k={trae_anchor:.4f}）")
-                    elif factor is not None:
-                        samples = len(mrows)
-                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                                for r in mrows))
-                        sample_hours = mhours
-                        note = "累计实扣样本不足，无法锚定"
-                    else:
-                        note = "该模型无官方消费倍率，暂不估算"
-            elif name == "raccoon":
-                if mrate is not None:
-                    rate = mrate
-                    source = "measured"
-                    samples = msamples
-                    sample_tokens = int(mtokens)
-                    sample_hours = mhours
-                    note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
-                else:
-                    mult = _row_multiplier("raccoon", entry.get("row") or {})
-                    factor = (float(mult["factor"])
-                              if mult and mult.get("factor") is not None else None)
-                    if factor is not None and factor <= 0:
-                        samples = len(mrows)
-                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                                for r in mrows))
-                        sample_hours = mhours
-                        note = "官方倍率 x0（限免），不计积分"
-                    elif factor is not None and raccoon_anchor is not None:
-                        rate = factor * raccoon_anchor
-                        source = "anchored"
-                        samples = len(mrows)
-                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                                for r in mrows))
-                        sample_hours = mhours
-                        note = (f"官方倍率 x{factor} × 平台实测均价锚定"
-                                f"（k={raccoon_anchor:.4f}）")
-                    elif factor is not None:
-                        samples = len(mrows)
-                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
-                                                for r in mrows))
-                        sample_hours = mhours
-                        note = "平台样本不足，无法锚定"
-                    else:
-                        note = "该模型无官方倍率，暂不估算"
             elif mrate is not None:
                 rate = mrate
                 source = "measured"
@@ -5519,14 +5412,23 @@ def estimate_snapshot(force=False):
                 "balance_scope": scope,
                 "note": note,
             })
-        if name == "raccoon" and platform_rate is not None and not any(
+        if name in ("raccoon", "trae") and platform_rate is not None and not any(
                 m["rate_per_mtok"] is not None for m in models):
-            # 请求日志缺失时没有逐模型样本；补一个平台均价行，让总览能回答
-            # 「这些积分还能跑多少 token」，并明确写清不是按模型拆出来的。
+            # 逐模型都拿不到实扣时，补一个平台均价行：回答「这些余额还能跑
+            # 多少 token」，并明确写清不是按模型拆出来的。绝不用官方倍率补模型价。
             est = (int(balance / platform_rate * 1_000_000)
                    if balance is not None else None)
+            if platform_source == "measured_7d":
+                label = "平台均价（近 7 日）"
+                note = "近 7 日实扣 ÷ 同期 token；请求日志重启后为空，未按模型细分"
+            elif platform_source == "measured_credits":
+                label = "平台均价（实测）"
+                note = "累计实扣计数器增量 ÷ 同期 token；逐模型样本不足，未做模型拆分"
+            else:
+                label = "平台均价（实测）"
+                note = "平台实测均价；逐模型样本不足，未做模型拆分"
             models.append({
-                "model": "平台均价（近 7 日）",
+                "model": label,
                 "rate_per_mtok": round(platform_rate, 4),
                 "rate_source": platform_source,
                 "samples": platform_samples,
@@ -5535,15 +5437,16 @@ def estimate_snapshot(force=False):
                 "est_tokens": est,
                 "model_balance": (round(balance, 2) if balance is not None else None),
                 "balance_scope": "全平台",
-                "note": "近 7 日实扣 ÷ 同期 token；请求日志重启后为空，未按模型细分",
+                "note": note,
             })
         models.sort(key=lambda m: (m["est_tokens"] is None, -(m["est_tokens"] or 0), m["model"]))
         item["models"] = models
         out.append(item)
     data = {"ok": True, "generated_at": int(now),
             "sample_basis": ("按模型 Σ实扣 ÷ Σtoken；千问用短样本相对价 × 钱包实测均价锚定；"
-                             "Trae 用累计实扣计数器增量 ÷ 同期 token，再按官方消费倍率分配到各模型；"
-                             "小浣熊请求日志缺失时用近 7 日积分账本 ÷ 同期 token 给平台均价兜底"),
+                             "Trae 只用累计实扣计数器增量 ÷ 同期 token 的平台均价，"
+                             "官方倍率不参与模型单价推算；小浣熊只认唯一账单关联的逐请求实扣，"
+                             "模型无样本时保持待测，请求日志缺失时用近 7 日账本给平台均价兜底"),
             "unit_note": ("各平台「分/Mtok」的分是平台自有积分单位，"
                           "跨平台的单价与余额都不可直接比较大小"),
             "platforms": out}
