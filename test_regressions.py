@@ -8,6 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import secrets
+import shutil
+import tempfile
 import threading
 import time
 import unittest
@@ -1257,6 +1259,92 @@ class GatewayTests(unittest.TestCase):
         self.assertIsNone(rows[0]['credit'])
         self.assertIsNone(rows[0]['cached_tokens'])
         self.assertGreater(rows[0]['created_at'], 0)
+
+    def test_raccoon_archive_dir_derives_from_engine_config(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            cfg = tmp / "config.json"
+            cfg.write_text(json.dumps({"state_file": "./data/state.json"}),
+                           encoding="utf-8")
+            up = {"launch": {"command": ["xhx2api.exe", "-config", str(cfg)],
+                             "cwd": str(tmp)}}
+            scope = isolated(ROOT / "router.py", {"_raccoon_archive_dir"},
+                             {"os": os, "json": json})
+            self.assertEqual(scope["_raccoon_archive_dir"](up),
+                             str(tmp / "data" / "requests"))
+            explicit = str(tmp / "custom-requests")
+            self.assertEqual(
+                scope["_raccoon_archive_dir"]({"request_archive": explicit}),
+                explicit)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_raccoon_archive_events_reads_newest_successful_rows(self):
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            older = tmp / "requests-2026-12-01.jsonl"
+            newer = tmp / "requests-2026-12-02.jsonl"
+            older.write_text(json.dumps({
+                "id": "req-old", "time": "2026-12-01T10:00:00+08:00",
+                "status": 200, "model": "sn-qwen4-max", "uid": "acct-a",
+                "total_tokens": 100}) + "\n", encoding="utf-8")
+            rows = [
+                {"id": "req-new-1", "time": "2026-12-02T10:00:00+08:00",
+                 "status": 200, "model": "sn-qwen4-max", "uid": "acct-a",
+                 "total_tokens": 200, "prompt_tokens": 150,
+                 "completion_tokens": 50},
+                {"id": "req-failed", "time": "2026-12-02T10:01:00+08:00",
+                 "status": 500, "model": "sn-qwen4-max", "uid": "acct-a",
+                 "total_tokens": 300},
+                {"id": "req-new-2", "time": "2026-12-02T10:02:00+08:00",
+                 "status": 200, "model": "sn-qwen4-max", "uid": "acct-a",
+                 "total_tokens": 400},
+            ]
+            newer.write_text("\n".join(json.dumps(row) for row in rows) + "\n",
+                             encoding="utf-8")
+            os.utime(older, (1000, 1000))
+            os.utime(newer, (2000, 2000))
+            scope = isolated(ROOT / "router.py",
+                             {"_raccoon_archive_events", "_raccoon_archive_dir",
+                              "_iso_epoch"},
+                             {"os": os, "json": json, "datetime": datetime})
+            events = scope["_raccoon_archive_events"](
+                {"request_archive": str(tmp)}, 2)
+            self.assertEqual([e["id"] for e in events], ["req-new-1", "req-new-2"])
+            self.assertEqual(events[0]["total_tokens"], 200)
+            self.assertEqual(events[0]["prompt_tokens"], 150)
+            self.assertIsNone(events[0]["credit"])
+            self.assertIsNone(events[0]["cached_tokens"])
+            self.assertGreater(events[0]["created_at"], 0)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_raccoon_estimate_rows_use_archive_when_ring_empty(self):
+        marker = "gw-0123456789abcdef0123456789abcdef"
+        archived = {"id": "req-1", "created_at": 2000.0,
+                    "model": "sn-qwen4-max", "uid": "acct-a",
+                    "account": "acct-a", "total_tokens": 1000,
+                    "prompt_tokens": 900, "completion_tokens": 100,
+                    "cached_tokens": None, "credit": None}
+        bill = {"account": "acct-a", "bill_id": "bill-1",
+                "event_name": "任务消耗 · " + marker, "points": -2,
+                "created_at": 2001.0}
+        link = {"request_id": "req-1", "marker": marker,
+                "model": "sn-qwen4-max", "at": 2000.0}
+        scope = isolated(ROOT / "router.py", {"_estimate_rows", "_iso_epoch"},
+                         {"engine_request": lambda *a, **k: {"events": []},
+                          "_raccoon_archive_events": lambda up, limit: [dict(archived)],
+                          "_raccoon_billing_rows": lambda up: [dict(bill)],
+                          "_read_raccoon_billing_links": lambda: [dict(link)],
+                          "_attach_raccoon_bills": self.ns["_attach_raccoon_bills"],
+                          "_num": self.ns["_num"], "_known_num": self.ns["_known_num"],
+                          "_estimate_at": self.ns["_estimate_at"]})
+        rows = scope["_estimate_rows"]({"name": "raccoon"})
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["id"], "req-1")
+        self.assertEqual(rows[0]["created_at"], 2000.0)
+        self.assertEqual(rows[0]["credit"], 2)
+        self.assertEqual(rows[0]["credit_source"], "matched_bill")
 
     def test_raccoon_platform_status_reads_overview(self):
         import urllib.request

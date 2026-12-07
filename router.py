@@ -4396,6 +4396,108 @@ RACCOON_BILLING_LINKS = os.path.join(HERE, "raccoon_billing_links.jsonl")
 _raccoon_billing_link_lock = threading.Lock()
 
 
+def _raccoon_archive_dir(up):
+    """xhx2api 的持久请求归档目录；显式配置优先，否则从 -config 的 state_file 推导。
+
+    `/panel/api/requests` 只读内存环形缓冲（RingSize 500），引擎一重启就清空，
+    于是账单还在、请求事件却没了，余量评估会退化成「样本不足」。xhx2api 默认
+    把请求元数据按天归档到 `state_file` 同目录的 `requests/`，重启后仍可读。
+    """
+    explicit = str(up.get("request_archive") or "").strip()
+    if explicit:
+        return explicit
+    launch = up.get("launch") if isinstance(up.get("launch"), dict) else {}
+    command = launch.get("command") if isinstance(launch.get("command"), list) else []
+    cwd = str(launch.get("cwd") or "").strip()
+    config_path = ""
+    for index, part in enumerate(command[:-1]):
+        if str(part) == "-config":
+            config_path = str(command[index + 1] or "").strip()
+            break
+    state_file = ""
+    if config_path:
+        if not os.path.isabs(config_path):
+            config_path = os.path.join(cwd or ".", config_path)
+        try:
+            with open(config_path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if isinstance(payload, dict):
+                state_file = str(payload.get("state_file") or "").strip()
+        except (OSError, ValueError):
+            state_file = ""
+        if not state_file:
+            state_file = "./data/state.json"
+        if not os.path.isabs(state_file):
+            state_file = os.path.join(os.path.dirname(config_path), state_file)
+    elif cwd:
+        state_file = os.path.join(cwd, "data", "state.json")
+    if not state_file:
+        return ""
+    state_file = os.path.normpath(state_file)
+    return os.path.normpath(os.path.join(os.path.dirname(state_file), "requests"))
+
+
+def _raccoon_archive_events(up, limit=1000):
+    """读取 xhx2api 按日归档的请求事件（只读元数据，不含 prompt）。
+
+    只认成功的请求（status 200/缺失），字段与 `/panel/api/requests` 同形，
+    `credit` 保持未知，留给账单关联阶段填充。坏行跳过，不因一行损坏丢整批。
+    """
+    folder = _raccoon_archive_dir(up)
+    if not folder:
+        return []
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    files = []
+    for name in names:
+        if not (name.startswith("requests-") and name.endswith(".jsonl")):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            files.append((os.path.getmtime(path), path))
+        except OSError:
+            continue
+    files.sort(reverse=True)
+    events = []
+    for _, path in files:
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.readlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if len(events) >= limit:
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("status") not in (None, 200):
+                continue
+            event_id = str(row.get("id") or "").strip()
+            if not event_id:
+                continue
+            events.append({
+                "id": event_id,
+                "created_at": _iso_epoch(row.get("time")),
+                "model": row.get("model") or "",
+                "uid": str(row.get("uid") or ""),
+                "account": row.get("account") or "",
+                "total_tokens": row.get("total_tokens") or 0,
+                "prompt_tokens": row.get("prompt_tokens") or 0,
+                "completion_tokens": row.get("completion_tokens") or 0,
+                "cached_tokens": None,
+                "credit": None,
+                "usage_missing": bool(row.get("usage_missing")),
+            })
+        if len(events) >= limit:
+            break
+    events.reverse()
+    return events
+
+
 def _raccoon_bill_link_for_request(model, at=None):
     """Create a random billing marker; never put prompt or caller title in the ledger."""
     request_id = secrets.token_hex(16)
@@ -4582,16 +4684,43 @@ def _estimate_rows(up):
     if name == "raccoon":
         # xhx2api 的请求日志是逐条事件；没有 credit / cached_tokens 字段，
         # 这两项保持未知，不能拿 0 冒充「零扣费/零缓存」。
-        data = engine_request(up, "GET", f"/panel/api/requests?limit={limit}", auth="bearer")
-        events = (data.get("events") if isinstance(data, dict) else data) or []
-        rows = []
+        api_events = []
+        try:
+            data = engine_request(up, "GET", f"/panel/api/requests?limit={limit}",
+                                  auth="bearer")
+            api_events = (data.get("events") if isinstance(data, dict) else data) or []
+        except Exception as exc:
+            # 引擎刚重启时内存环形缓冲是空的（甚至端点短暂不可用），但按日归档
+            # 还在；不能让一次读失败把历史样本整体清零。
+            log("raccoon estimate: requests endpoint unavailable: %s: %s"
+                % (type(exc).__name__, exc))
+        archive_fn = globals().get("_raccoon_archive_events")
+        archive_events = []
+        if callable(archive_fn):
+            try:
+                archive_events = archive_fn(up, limit)
+            except Exception as exc:
+                log("raccoon estimate: request archive read failed: %s: %s"
+                    % (type(exc).__name__, exc))
         all_events = []
-        for e in events:
+        seen_ids = set()
+        for e in list(api_events) + list(archive_events):
             if not isinstance(e, dict) or e.get("status") not in (None, 200):
                 continue
+            event_id = str(e.get("id") or "")
+            if event_id and event_id in seen_ids:
+                continue
+            if event_id:
+                seen_ids.add(event_id)
+            # API 事件带 ISO time；归档事件已被 _raccoon_archive_events 归一成
+            # created_at。这里不能统一只读 time，否则归档行的时间会变成 0，
+            # 账单关联的 ±900 秒校验必然失败。
+            created_at = _num(e.get("created_at"))
+            if created_at <= 0:
+                created_at = _iso_epoch(e.get("time"))
             event = {
-                "id": str(e.get("id") or ""),
-                "created_at": _iso_epoch(e.get("time")),
+                "id": event_id,
+                "created_at": created_at,
                 "model": e.get("model") or "",
                 "uid": str(e.get("uid") or ""),
                 "account": e.get("account") or "",
@@ -4600,9 +4729,12 @@ def _estimate_rows(up):
                 "completion_tokens": e.get("completion_tokens") or 0,
                 "cached_tokens": None,
                 "credit": None,
+                "usage_missing": bool(e.get("usage_missing")),
             }
             all_events.append(event)
-            rows.append(event)
+        if len(all_events) > limit:
+            all_events.sort(key=_estimate_at)
+            all_events = all_events[-limit:]
         bills = _raccoon_billing_rows(up)
         return _attach_raccoon_bills(all_events, bills, _read_raccoon_billing_links())
     if name == "workbuddy":

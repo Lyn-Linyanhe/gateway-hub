@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### 修复
+
+- 小浣熊余量评估不再因 xhx2api 重启而退化成「样本不足」：`/panel/api/requests` 只读内存环形缓冲（重启即空），网关现在同时读取 xhx2api 按日归档的 `data/requests/requests-*.jsonl`，合并去重后再与积分账单/请求关联表匹配。归档目录优先取 upstream 的 `request_archive`，否则从其 `-config` 的 `state_file` 推导。
+
 ## v1.13.1 · 2026-12-05
 
 ### 修复
