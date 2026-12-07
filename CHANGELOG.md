@@ -4,7 +4,7 @@
 
 ### 新功能
 
-- 额度预估增加人民币性价比口径：config 新增 `account_purchase`（按平台配置买号价 `price_cny` 与初始积分 `initial_credits`），模型行输出 `rmb_per_mtok`（买号价 ÷ 初始积分 × 实测积分/Mtok）和 `tokens_per_cny`；支持 `daily_checkin_credits`（可写数字或按 `cn`/`intl` 分区的映射）与 `checkin_days`，再输出 `rmb_per_mtok_checkin`、`tokens_per_cny_checkin` 和摊薄后的 `effective_rmb_per_credit`。看板每个模型块同时显示裸买号价与「含签到 N 天」两行，平台头显示买号折算；另提供按 ¥/Mtok 升序的 `rmb_comparison`。只用于同一模型在不同平台或不同买号方案之间的比较；未配置采购信息时不出人民币字段，不拿官方充值价猜。
+- 额度预估增加人民币性价比口径：config 新增 `account_purchase`（按平台配置买号价 `price_cny` 与初始积分 `initial_credits`），模型行输出 `rmb_per_100m`（跑 1 亿 token 需要多少元）和 `tokens_per_cny`，并保留 `rmb_per_mtok` 兼容字段；支持 `daily_checkin_credits`（可写数字或按 `cn`/`intl` 分区的映射）与 `checkin_days`，再输出 `rmb_per_100m_checkin`、`tokens_per_cny_checkin` 和摊薄后的 `effective_rmb_per_credit`。看板每个模型块同时显示裸买号价与「含签到 N 天」两行，平台头显示买号折算；另提供按 ¥/亿 token 升序的 `rmb_comparison`。只用于同一模型在不同平台或不同买号方案之间的比较；未配置采购信息时不出人民币字段，不拿官方充值价猜。
 
 ### 修复
 

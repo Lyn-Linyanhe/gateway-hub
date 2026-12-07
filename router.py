@@ -5313,9 +5313,13 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         # 不同买号方案/平台有意义，不能跨模型当能力或性价比结论。
         "rmb_per_mtok": (round(rmb_per_mtok, 6)
                          if rmb_per_mtok is not None else None),
+        "rmb_per_100m": (round(rmb_per_mtok * 100, 6)
+                         if rmb_per_mtok is not None else None),
         "tokens_per_cny": tokens_per_cny,
         # 含每日签到：分母加上 daily_checkin_credits × checkin_days。
         "rmb_per_mtok_checkin": (round(rmb_checkin, 6)
+                                 if rmb_checkin is not None else None),
+        "rmb_per_100m_checkin": (round(rmb_checkin * 100, 6)
                                  if rmb_checkin is not None else None),
         "tokens_per_cny_checkin": tokens_checkin,
         "daily_checkin_credits": (purchase or {}).get("daily_checkin_credits"),
@@ -5564,6 +5568,20 @@ def estimate_snapshot(force=False):
                     now=now, catalog=catalog, qwen_anchor=qwen_anchor,
                     raccoon_seen=raccoon_seen, realm=vrealm)
                 models.append(entry_model)
+        if name == "workbuddy":
+            # 同一区里的多个模型共用同一份余额池：各自的「预计 token」是
+            # 「这些钱全给这个模型用」的上限，不是可以相加的额度。加一句说明，
+            # 否则看板上一列数字看起来像互不相干的独立配额。
+            pool_claims = {}
+            for m in models:
+                if m.get("est_tokens") is None or m.get("model_balance") is None:
+                    continue
+                pool_claims.setdefault(m.get("balance_scope"), []).append(m["model"])
+            for m in models:
+                peers = pool_claims.get(m.get("balance_scope")) or []
+                if len(peers) > 1 and m.get("est_tokens") is not None:
+                    m["note"] += ("；与 %d 个模型共用同一份余额，此数为独占该余额的上限"
+                                  % (len(peers) - 1))
         if name in ("raccoon", "trae") and platform_rate is not None and not any(
                 m["rate_per_mtok"] is not None for m in models):
             # 逐模型都拿不到实扣时，补一个平台均价行：回答「这些余额还能跑
@@ -5606,8 +5624,12 @@ def estimate_snapshot(force=False):
                 "free_tokens": 0,
                 "rmb_per_mtok": (round(rmb_per_mtok, 6)
                                  if rmb_per_mtok is not None else None),
+                "rmb_per_100m": (round(rmb_per_mtok * 100, 6)
+                                 if rmb_per_mtok is not None else None),
                 "tokens_per_cny": tokens_per_cny,
                 "rmb_per_mtok_checkin": (round(rmb_checkin, 6)
+                                         if rmb_checkin is not None else None),
+                "rmb_per_100m_checkin": (round(rmb_checkin * 100, 6)
                                          if rmb_checkin is not None else None),
                 "tokens_per_cny_checkin": tokens_checkin,
                 "daily_checkin_credits": purchase.get("daily_checkin_credits"),
@@ -5625,7 +5647,9 @@ def estimate_snapshot(force=False):
                 "platform": platform["name"],
                 "model": model["model"],
                 "rmb_per_mtok": model["rmb_per_mtok"],
+                "rmb_per_100m": model.get("rmb_per_100m"),
                 "rmb_per_mtok_checkin": model.get("rmb_per_mtok_checkin"),
+                "rmb_per_100m_checkin": model.get("rmb_per_100m_checkin"),
                 "rate_per_mtok": model["rate_per_mtok"],
                 "samples": model.get("samples"),
                 "balance_scope": model.get("balance_scope"),
@@ -5639,7 +5663,7 @@ def estimate_snapshot(force=False):
                              "模型无样本时保持待测，请求日志缺失时用近 7 日账本给平台均价兜底"),
             "unit_note": ("各平台「分/Mtok」的分是平台自有积分单位，"
                           "跨平台的单价与余额都不可直接比较大小；"
-                          "¥/Mtok 按 config 的 account_purchase（买号价 ÷ 初始积分）折算，"
+                          "¥/亿 token 按 config 的 account_purchase（买号价 ÷ 初始积分）折算，"
                           "「含签到」再按每日签到积分 × checkin_days 摊薄；"
                           "仅用于同一模型的不同平台/买号方案比较"),
             "rmb_comparison": comparison,

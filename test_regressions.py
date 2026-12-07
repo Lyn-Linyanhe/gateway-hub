@@ -500,10 +500,12 @@ class GatewayTests(unittest.TestCase):
         # 4 积分 / 3000 token = 1333.33 分/Mtok；× (6/2000 元/分) = 4 元/Mtok。
         self.assertEqual(model['rate_per_mtok'],round(4/3000*1_000_000,4))
         self.assertEqual(model['rmb_per_mtok'],4.0)
+        self.assertEqual(model['rmb_per_100m'],400.0)
         self.assertEqual(model['tokens_per_cny'],250_000)
         self.assertEqual(item['purchase']['rmb_per_credit'],0.003)
         data=self.ns['estimate_snapshot'](True)
         self.assertEqual(data['rmb_comparison'][0]['rmb_per_mtok'],4.0)
+        self.assertEqual(data['rmb_comparison'][0]['rmb_per_100m'],400.0)
         # 签到摊薄：6 元买 2000，签到 100/天 × 30 天 → 5000 积分。
         item=self.estimate([{'enabled':True,'remain':120,'realm':'cn'}], rows,
                            platform='workbuddy',
@@ -516,6 +518,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(item['purchase']['effective_credits'],5000.0)
         self.assertEqual(model['rmb_per_mtok'],4.0)
         self.assertEqual(model['rmb_per_mtok_checkin'],1.6)
+        self.assertEqual(model['rmb_per_100m_checkin'],160.0)
         self.assertEqual(model['tokens_per_cny_checkin'],625_000)
         self.assertEqual(model['daily_checkin_credits'],100)
         self.assertEqual(model['checkin_days'],30)
@@ -4223,11 +4226,11 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  // 买号成本折算：平台头展示采购价，模型块展示 ¥/Mtok。
  run("EST_CACHE={ts:Date.now(),data:{platforms:[{name:'workbuddy',balance:100,known:1,total:1,purchase:{price_cny:6,initial_credits:2000,rmb_per_credit:0.003},models:[{model:'ds',rate_per_mtok:51.02,est_tokens:1960015,rmb_per_mtok:0.15306,tokens_per_cny:6532010,note:'x',samples:3}]}]}};renderEstimate()");
  assert.match(el('overview-estimate').innerHTML,/买号 ¥6/);
- assert.match(el('overview-estimate').innerHTML,/¥0\.1531/);
+ assert.match(el('overview-estimate').innerHTML,/¥15\.31/);
  // 含签到折算单独一行，且与裸买号价区分。
  run("EST_CACHE={ts:Date.now(),data:{platforms:[{name:'workbuddy',balance:100,known:1,total:1,purchase:{price_cny:6,initial_credits:2000,rmb_per_credit:0.003,daily_checkin_credits:100,checkin_days:30},models:[{model:'ds',rate_per_mtok:51.02,est_tokens:1960015,rmb_per_mtok:0.15306,rmb_per_mtok_checkin:0.061224,tokens_per_cny:6532010,note:'x',samples:3}]}]}};renderEstimate()");
  assert.match(el('overview-estimate').innerHTML,/含签到30天/);
- assert.match(el('overview-estimate').innerHTML,/¥0\.0612/);
+ assert.match(el('overview-estimate').innerHTML,/¥6\.12/);
  // Manual refresh must force the estimate; the 30s auto refresh must keep the 5-minute cache.
  let estimateCalls=[];
  fetchImpl=async p=>{
