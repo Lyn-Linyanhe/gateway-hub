@@ -73,7 +73,7 @@ class GatewayTests(unittest.TestCase):
         self.ns = isolated(ROOT / "router.py", {
             "_rewrite_sse_model", "_rewrite_sse_chunks", "forward", "_action_status", "Handler",
             "_num", "_known_num", "_checkin_tally", "_wb_route_realm", "_wb_usable_realms",
-            "estimate_snapshot", "_credit_rate", "_wallet_rate",
+            "estimate_snapshot", "_credit_rate", "_wallet_rate", "_split_free_rows",
             "_read_wallet_history", "_estimate_public_model", "_qwen_sample",
             "_row_multiplier", "normalize_wb", "normalize_qoder", "_wb_account_realms",
             "_wb_pool_fetch", "_wb_dual_prefer", "normalize_raccoon", "_shanghai_today",
@@ -447,6 +447,37 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(model['sample_tokens'],40000)
         self.assertEqual(model['est_tokens'],50_000_000)
         self.assertIn('Σ实扣',model['note'])
+
+    def test_free_limited_rows_do_not_dilute_model_rate(self):
+        """限免请求（credit=0）的 token 不能进单价分母，否则预测虚高。"""
+        now=time.time()
+        rows=[
+            {'created_at':now-40,'model':'ds','total_tokens':1000,'credit':1},
+            {'created_at':now-30,'model':'ds','total_tokens':1000,'credit':1},
+            {'created_at':now-20,'model':'ds','total_tokens':1000,'credit':2},
+            # 限免期：同样记账 token，但 0 积分。
+            {'created_at':now-10,'model':'ds','total_tokens':9000,'credit':0},
+            {'created_at':now-5,'model':'ds','total_tokens':9000,'credit':0},
+        ]
+        item=self.estimate([{'enabled':True,'remain':120,'realm':'cn'}], rows,
+                           platform='workbuddy',
+                           catalog=[{'platform':'workbuddy','public':'ds',
+                                     'upstream':'ds','row':{}}])
+        model=item['models'][0]
+        # 收费期单价 = 4 积分 / 3000 token = 1333.33 分/Mtok；
+        # 若把 18000 限免 token 计入分母会被稀释到约 190。
+        self.assertEqual(model['rate_per_mtok'],round(4/3000*1_000_000,4))
+        self.assertEqual(model['samples'],3)
+        self.assertEqual(model['sample_tokens'],3000)
+        self.assertEqual(model['free_tokens'],18000)
+        self.assertEqual(model['est_tokens'],int(120/(4/3000*1_000_000)*1_000_000))
+        self.assertIn('限免',model['note'])
+        paid, free=self.ns['_split_free_rows'](rows)
+        self.assertEqual((len(paid),len(free)),(3,2))
+        # credit 未知（None）两边都不进：未知不等于免费。
+        paid, free=self.ns['_split_free_rows'](
+            [{'total_tokens':10,'credit':None},{'total_tokens':10,'credit':0}])
+        self.assertEqual((len(paid),len(free)),(0,1))
 
     def test_qwen_model_without_sample_price_is_unknown(self):
         now=time.time()
@@ -4813,7 +4844,7 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
 
         scope = isolated(ROOT / "router.py", {
             "Handler", "_platform_status_cached", "_clear_status_cache", "estimate_snapshot",
-            "_known_num", "_num", "_credit_rate", "_estimate_at",
+            "_known_num", "_num", "_credit_rate", "_estimate_at", "_split_free_rows",
         }, {
             "CONFIG": {"upstreams": [{"name": "qoder", "base_url": "http://127.0.0.1:8790"}],
                        "disabled_platforms": [], "listen_port": 8787},

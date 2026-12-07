@@ -7,6 +7,7 @@
 - 小浣熊余量评估不再因 xhx2api 重启而退化成「样本不足」：`/panel/api/requests` 只读内存环形缓冲（重启即空），网关现在同时读取 xhx2api 按日归档的 `data/requests/requests-*.jsonl`，合并去重后再与积分账单/请求关联表匹配。归档目录优先取 upstream 的 `request_archive`，否则从其 `-config` 的 `state_file` 推导。
 - 官方 credits / consumption_rate 倍率只保留在模型页展示，不再参与额度预估：上游没有把倍率的计费方案讲清楚，拿它乘平台均价属于推算，已从 Trae 与小浣熊的模型单价估计中移除；模型单价只认逐请求实扣，拿不到就保持「样本不足 / 待测」。
 - 请求日志与归档都不可用时，平台均价回退到 `/panel/api/points` 的 `spent_7d` ÷ `/panel/api/usage` 近 7 日 token；只做平台级兜底，不按模型编造拆分。
+- 限免请求不再稀释单价：国际版 `deepseek-v4.1-flash` 限免期（目录 `credits=x0.00`）的请求 `credit=0` 但 token 照记，之前这些 token 进了单价分母，把该模型单价从 4.19 拉到 2.13 分/Mtok、余量预测虚高近一倍。现在 `credit=0` 的行只用于标注「另有 N 条限免请求、M token 未计入单价」，不进分母；`credit` 未知的行两边都不进。
 
 ## v1.13.1 · 2026-12-05
 

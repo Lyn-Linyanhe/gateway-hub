@@ -4970,6 +4970,26 @@ def _credit_rate(rows):
     return total_credit / total_tokens * 1_000_000, priced_rows, total_tokens
 
 
+def _split_free_rows(rows):
+    """把「实扣 0 积分」的限免请求与正常扣费请求分开。
+
+    为什么必须分开：国际版 deepseek-v4.1-flash 有活动限免期（目录 `credits`
+    写 `x0.00`），这些请求 `credit=0` 但 token 照记。如果把它们算进分母，
+    同一模型的单价会被按限免占比稀释——实测把 4.19 分/Mtok 拉到 2.13，
+    余量预测随之虚高一倍。credit 未知（None）的行两边都不进：未知不等于免费。
+    """
+    paid, free = [], []
+    for row in rows:
+        credit = _known_num(row.get("credit"))
+        if credit is None:
+            continue
+        if credit > 0:
+            paid.append(row)
+        elif credit == 0:
+            free.append(row)
+    return paid, free
+
+
 def _wallet_rate(rows, history):
     """钱包快照差 ÷ 同期 token → (分/Mtok, 账号数, 样本 token, 覆盖小时)。
 
@@ -5292,7 +5312,10 @@ def estimate_snapshot(force=False):
                         "仅平台均价，未按模型细分）"
                     )
         else:
-            platform_rate, platform_samples, platform_tokens = _credit_rate(rows)
+            # 限免请求（credit=0）不进单价分母，否则会把同模型单价按限免
+            # 占比稀释；只统计真正扣过费的行。
+            platform_rate, platform_samples, platform_tokens = _credit_rate(
+                _split_free_rows(rows)[0])
             first_at = min((_estimate_at(r) for r in rows if _estimate_at(r)), default=0.0)
             platform_hours = (round(max(0.0, (now - first_at) / 3600), 1)
                               if first_at else None)
@@ -5363,8 +5386,13 @@ def estimate_snapshot(force=False):
                 mrate, msamples, mtokens = _credit_rate(
                     [r for r in mrows if not r.get("usage_missing")
                      and r.get("credit_reported") is True])
+                mfree = []
             else:
-                mrate, msamples, mtokens = _credit_rate(mrows)
+                # 限免请求（credit=0）只用于标注，不进单价分母。
+                mpaid, mfree = _split_free_rows(mrows)
+                mrate, msamples, mtokens = _credit_rate(mpaid)
+            free_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                                  for r in mfree))
             mfirst = min((_estimate_at(r) for r in mrows if _estimate_at(r)), default=0.0)
             mhours = round(max(0.0, (now - mfirst) / 3600), 1) if mfirst else None
             rate = None
@@ -5404,6 +5432,16 @@ def estimate_snapshot(force=False):
                 sample_tokens = int(mtokens)
                 sample_hours = mhours
                 note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
+            if free_tokens > 0:
+                # 限免请求不计价，但必须让人知道预测是「按收费期单价」算的；
+                # 活动结束后同样的余额能跑的 token 会变少。
+                free_rows = len(mfree)
+                if rate is not None:
+                    note += ("；另有 %d 条限免请求（%d token）按 0 积分，"
+                             "未计入单价" % (free_rows, free_tokens))
+                else:
+                    note = ("最近 %d 条请求都是限免（%d token，0 积分），"
+                            "收费期单价待测" % (free_rows, free_tokens))
             est = None
             if model_balance is None:
                 note = "余额待测，暂不估算"
@@ -5421,6 +5459,7 @@ def estimate_snapshot(force=False):
                                   if model_balance is not None else None),
                 "balance_scope": scope,
                 "note": note,
+                "free_tokens": free_tokens,
             })
         if name in ("raccoon", "trae") and platform_rate is not None and not any(
                 m["rate_per_mtok"] is not None for m in models):
