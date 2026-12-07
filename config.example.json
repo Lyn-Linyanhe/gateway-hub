@@ -7,14 +7,15 @@
     "workbuddy": {
       "price_cny": 6,
       "initial_credits": 2000,
-      "daily_checkin_credits": {"cn": 100, "intl": 0},
-      "checkin_days": 30
+      "realms": ["cn"],
+      "daily_checkin_credits": {"cn": 100},
+      "checkin_days": 20
     },
     "trae": {
       "price_cny": 4,
       "initial_credits": 2000,
       "daily_checkin_credits": 100,
-      "checkin_days": 30
+      "checkin_days": 20
     }
   },
   "disabled_platforms": [],

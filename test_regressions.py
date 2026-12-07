@@ -506,22 +506,21 @@ class GatewayTests(unittest.TestCase):
         data=self.ns['estimate_snapshot'](True)
         self.assertEqual(data['rmb_comparison'][0]['rmb_per_mtok'],4.0)
         self.assertEqual(data['rmb_comparison'][0]['rmb_per_100m'],400.0)
-        # 签到摊薄：6 元买 2000，签到 100/天 × 30 天 → 5000 积分。
+        # 签到摊薄：默认 20 天；6 元买 2000，签到 100/天 × 20 天 → 4000 积分。
         item=self.estimate([{'enabled':True,'remain':120,'realm':'cn'}], rows,
                            platform='workbuddy',
                            catalog=[{'platform':'workbuddy','public':'ds',
                                      'upstream':'ds','row':{}}],
                            purchase={'price_cny':6,'initial_credits':2000,
-                                     'daily_checkin_credits':100,
-                                     'checkin_days':30})
+                                     'daily_checkin_credits':100})
         model=item['models'][0]
-        self.assertEqual(item['purchase']['effective_credits'],5000.0)
+        self.assertEqual(item['purchase']['effective_credits'],4000.0)
         self.assertEqual(model['rmb_per_mtok'],4.0)
-        self.assertEqual(model['rmb_per_mtok_checkin'],1.6)
-        self.assertEqual(model['rmb_per_100m_checkin'],160.0)
-        self.assertEqual(model['tokens_per_cny_checkin'],625_000)
+        self.assertEqual(model['rmb_per_mtok_checkin'],2.0)
+        self.assertEqual(model['rmb_per_100m_checkin'],200.0)
+        self.assertEqual(model['tokens_per_cny_checkin'],500_000)
         self.assertEqual(model['daily_checkin_credits'],100)
-        self.assertEqual(model['checkin_days'],30)
+        self.assertEqual(model['checkin_days'],20)
         # 没配置采购价时不出人民币字段，不拿官方价猜。
         item=self.estimate([{'enabled':True,'remain':120,'realm':'cn'}], rows,
                            platform='workbuddy',
@@ -537,12 +536,18 @@ class GatewayTests(unittest.TestCase):
                        {'CONFIG':{'account_purchase':{
                            'ok':{'price_cny':6,'initial_credits':2000},
                            'zero':{'price_cny':0,'initial_credits':2000},
-                           'missing':{'price_cny':6}}},
+                           'missing':{'price_cny':6},
+                           'cnonly':{'price_cny':6,'initial_credits':2000,
+                                     'realms':['cn'],
+                                     'daily_checkin_credits':{'cn':100}}}},
                         '_known_num':self.ns['_known_num']})
         self.assertEqual(scope['_purchase_economics']('ok')['rmb_per_credit'],0.003)
         self.assertIsNone(scope['_purchase_economics']('zero'))
         self.assertIsNone(scope['_purchase_economics']('missing'))
         self.assertIsNone(scope['_purchase_economics']('absent'))
+        # 只买国内号：国际版模型不能套这个采购价。
+        self.assertIsNotNone(scope['_purchase_economics']('cnonly','cn'))
+        self.assertIsNone(scope['_purchase_economics']('cnonly','intl'))
 
     def test_dual_realm_model_splits_into_two_rows(self):
         """双区同名模型按区各出一行：单价与余额不能跨区混用。"""

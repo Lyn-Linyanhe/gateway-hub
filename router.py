@@ -4999,12 +4999,20 @@ def _purchase_economics(platform, realm=None):
 
     签到会把分母做大：`initial_credits + daily_checkin_credits × checkin_days`。
     `daily_checkin_credits` 可以是数字（全平台）或按区映射（WorkBuddy 国内
-    100/天、国际没有签到则填 0）。默认按 30 天折算，只是展示口径；账号实际
-    能用多少天、积分是否提前过期，仍决定真实成本。
+    100/天、国际账号不送积分就不配）。默认按 20 天折算，只是展示口径；账号
+    实际能用多少天、积分是否提前过期，仍决定真实成本。
+    `realms` 可限定采购方案适用的区（WorkBuddy 只买国内号 → ["cn"]），
+    国际版模型因此不出人民币价，而不是拿国内买号价套到国际余额上。
     """
     raw = (CONFIG.get("account_purchase") or {}).get(platform)
     if not isinstance(raw, dict):
         return None
+    allowed = raw.get("realms")
+    if isinstance(allowed, (list, tuple)) and allowed:
+        if realm is None:
+            realm = str(allowed[0])
+        elif realm not in allowed:
+            return None
     price = _known_num(raw.get("price_cny", raw.get("price")))
     credits = _known_num(raw.get("initial_credits", raw.get("credits")))
     if price is None or credits is None or price <= 0 or credits <= 0:
@@ -5017,7 +5025,7 @@ def _purchase_economics(platform, realm=None):
         daily = 0
     days = _known_num(raw.get("checkin_days"))
     if days is None or days <= 0:
-        days = 30
+        days = 20
     effective_credits = credits + daily * days
     if effective_credits <= 0:
         effective_credits = credits
