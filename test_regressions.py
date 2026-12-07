@@ -1086,6 +1086,35 @@ class GatewayTests(unittest.TestCase):
             self.assertIsNone(scope["_attach_raccoon_bills"](
                 bad_event, bad_bills, bad_links)[0].get("credit"))
 
+    def test_raccoon_aggregate_rate_uses_spent_and_usage_when_request_log_empty(self):
+        fixed_now = time.mktime(time.strptime("2026-12-07 15:00:00", "%Y-%m-%d %H:%M:%S"))
+        scope = isolated(ROOT / "router.py", {"_raccoon_aggregate_rate"}, {
+            "_raccoon_points_audit": lambda up: {
+                "acct-a": {"spent_7d": 629},
+                "acct-b": {"spent_7d": 633},
+            },
+            "_raccoon_usage_snapshot": lambda up: {"days": [
+                {"date": "2026-11-01", "total_tokens": 99999999},  # 窗口外，不能计入
+                {"date": "2026-12-01", "total_tokens": 27258786},
+                {"date": "2026-12-02", "total_tokens": 40487210},
+                {"date": "2026-12-03", "total_tokens": 54232},
+                {"date": "2026-12-04", "total_tokens": 8590065},
+            ]},
+            "_known_num": self.ns["_known_num"], "_iso_epoch": self.ns["_iso_epoch"],
+        })
+        result = scope["_raccoon_aggregate_rate"]({"name": "raccoon"}, fixed_now)
+        self.assertAlmostEqual(result["rate"], 1262 / 76390293 * 1000000, places=4)
+        self.assertEqual(result["spent"], 1262)
+        self.assertEqual(result["tokens"], 76390293)
+        self.assertEqual(result["days"], 4)
+        # 任一侧没有数据都返回 None，不能拿 0 冒充「零消耗」。
+        empty = isolated(ROOT / "router.py", {"_raccoon_aggregate_rate"}, {
+            "_raccoon_points_audit": lambda up: {},
+            "_raccoon_usage_snapshot": lambda up: {"days": []},
+            "_known_num": self.ns["_known_num"], "_iso_epoch": self.ns["_iso_epoch"],
+        })
+        self.assertIsNone(empty["_raccoon_aggregate_rate"]({"name": "raccoon"}, fixed_now))
+
     def test_raccoon_request_link_uses_random_marker_without_prompt(self):
         scope = isolated(ROOT / "router.py", {"_raccoon_bill_link_for_request"}, {
             "secrets": secrets, "time": time})
@@ -1155,6 +1184,40 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(model['samples'],3)
         self.assertEqual(model['sample_tokens'],3000)
         self.assertEqual(model['rate_source'],'measured')
+
+    def test_raccoon_models_anchor_official_credits_rates(self):
+        """没有逐请求账单的模型，用目录 credits 从实测平台均价锚定。"""
+        now=time.time()
+        rows=[
+            {'created_at':now-30,'model':'sn-qwen4-max',
+             'total_tokens':1000,'credit':2,'credit_source':'matched_bill'},
+            {'created_at':now-20,'model':'sn-qwen4-max',
+             'total_tokens':1000,'credit':1,'credit_source':'matched_bill'},
+            {'created_at':now-10,'model':'sn-qwen4-max',
+             'total_tokens':1000,'credit':1,'credit_source':'matched_bill'},
+        ]
+        catalog=[
+            {'platform':'raccoon','public':'sn-qwen4-max',
+             'upstream':'sn-qwen4-max','row':{'credits':'x0.75'}},
+            {'platform':'raccoon','public':'sn-deepseek-v4-1-flash-1017',
+             'upstream':'sn-deepseek-v4-1-flash-1017','row':{'credits':'x0.25'}},
+            {'platform':'raccoon','public':'sn-kimi-k3-1-pro',
+             'upstream':'sn-kimi-k3-1-pro','row':{'credits':'x1'}},
+        ]
+        platform=self.estimate([{'enabled':True,'remain':18_420,'realm':'cn'}],
+                               rows,platform='raccoon',catalog=catalog)
+        by={m['model']:m for m in platform['models']}
+        measured=4/3000*1_000_000
+        base=measured/0.75
+        self.assertEqual(platform['rate_per_mtok'],round(measured,4))
+        self.assertEqual(platform['samples'],3)
+        self.assertEqual(by['sn-qwen4-max']['rate_source'],'measured')
+        self.assertEqual(by['sn-qwen4-max']['rate_per_mtok'],round(measured,4))
+        self.assertEqual(by['sn-deepseek-v4-1-flash-1017']['rate_source'],'anchored')
+        self.assertEqual(by['sn-deepseek-v4-1-flash-1017']['rate_per_mtok'],
+                         round(base*0.25,4))
+        self.assertEqual(by['sn-kimi-k3-1-pro']['rate_source'],'anchored')
+        self.assertEqual(by['sn-kimi-k3-1-pro']['rate_per_mtok'],round(base,4))
 
     def test_raccoon_response_id_requires_success(self):
         scope = isolated(ROOT / "router.py", {"_raccoon_response_id"}, {"json": json})

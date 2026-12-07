@@ -3413,6 +3413,14 @@ _raccoon_points_cache = {"ts": 0.0, "by_uid": {}, "fail_ts": 0.0}
 RACCOON_POINTS_TTL = 300.0
 RACCOON_POINTS_FAIL_TTL = 60.0
 
+#: /panel/api/requests 只存内存，引擎重启后为空；/panel/api/usage 的日粒度
+#: token 快照是落盘的。额度预估用后者给前者兜底，避免一重启就永远
+#: 「样本不足」。
+_raccoon_usage_lock = threading.Lock()
+_raccoon_usage_cache = {"ts": 0.0, "data": None, "fail_ts": 0.0}
+RACCOON_USAGE_TTL = 300.0
+RACCOON_USAGE_FAIL_TTL = 60.0
+
 # 官方 wb 仓库已下线（GitHub 404），引擎自带检查因此永远拿不到 latest。
 # 回退到社区镜像的 release tag：只作参照，明确标注镜像可能滞后；可用
 # config.json 的 wb_update_mirror（owner/repo）覆盖这一默认值。
@@ -3660,6 +3668,62 @@ def _raccoon_points_audit(up):
     with _raccoon_points_lock:
         _raccoon_points_cache.update(ts=time.time(), by_uid=by_uid)
     return by_uid
+
+
+def _raccoon_usage_snapshot(up):
+    """GET /panel/api/usage 的日粒度 token 快照；5 分钟缓存，失败退避 60 秒。"""
+    now = time.time()
+    with _raccoon_usage_lock:
+        cache = _raccoon_usage_cache
+        if cache.get("data") is not None and now - cache["ts"] < RACCOON_USAGE_TTL:
+            return cache["data"]
+        if now - float(cache.get("fail_ts") or 0.0) < RACCOON_USAGE_FAIL_TTL:
+            return None
+    try:
+        data = engine_request(up, "GET", "/panel/api/usage", auth="bearer", timeout=15)
+    except Exception:
+        with _raccoon_usage_lock:
+            _raccoon_usage_cache["fail_ts"] = time.time()
+        return None
+    payload = data if isinstance(data, dict) else None
+    with _raccoon_usage_lock:
+        _raccoon_usage_cache.update(ts=time.time(), data=payload)
+    return payload
+
+
+def _raccoon_aggregate_rate(up, now=None):
+    """请求日志为空时，用近 7 日「实扣积分 ÷ 记账 token」算平台均价。
+
+    只做平台级兜底，不按模型拆分：/panel/api/requests 重启即清空，而
+    /panel/api/usage 的 days 与 /panel/api/points 的 spent_7d 是落盘事实。
+    任一侧缺失都返回 None，不拿 0 冒充。
+    """
+    now = float(now if now is not None else time.time())
+    spent = 0.0
+    for audit in (_raccoon_points_audit(up) or {}).values():
+        if not isinstance(audit, dict):
+            continue
+        value = _known_num(audit.get("spent_7d"))
+        if value is not None and value > 0:
+            spent += value
+    usage = _raccoon_usage_snapshot(up) or {}
+    tokens = 0
+    days = 0
+    cutoff = now - 7 * 86400
+    for day in usage.get("days") or []:
+        if not isinstance(day, dict):
+            continue
+        at = _iso_epoch(str(day.get("date") or "") + "T00:00:00")
+        if not at or at < cutoff:
+            continue
+        value = _known_num(day.get("total_tokens"))
+        if value is not None and value > 0:
+            tokens += value
+            days += 1
+    if spent <= 0 or tokens <= 0:
+        return None
+    return {"rate": spent / tokens * 1e6, "spent": spent,
+            "tokens": tokens, "days": days}
 
 
 STATUS_CACHE_TTL = 2.0
@@ -5200,6 +5264,28 @@ def estimate_snapshot(force=False):
                         item["rate_note"] = (
                             "Trae 累计实扣计数器有 %d 个快照，但尚未观察到「扣费增长 + "
                             "同期有 token 记录」的完整区间，继续采集" % points)
+        elif name == "raccoon":
+            platform_rate, platform_samples, platform_tokens = _credit_rate(rows)
+            first_at = min((_estimate_at(r) for r in rows if _estimate_at(r)), default=0.0)
+            platform_hours = (round(max(0.0, (now - first_at) / 3600), 1)
+                              if first_at else None)
+            platform_source = "measured"
+            if platform_rate is None:
+                # 请求日志只存内存，引擎重启后 /panel/api/requests 为空；
+                # 积分账本与日 token 快照是落盘的，用近 7 日实扣 ÷ 同期 token
+                # 兜底。只给平台均价，不按模型编造拆分。
+                rate_fn = globals().get("_raccoon_aggregate_rate")
+                aggregate = rate_fn(up) if callable(rate_fn) else None
+                if aggregate:
+                    platform_rate = aggregate["rate"]
+                    platform_samples = aggregate["days"]
+                    platform_tokens = aggregate["tokens"]
+                    platform_hours = 7 * 24
+                    platform_source = "measured_7d"
+                    item["rate_note"] = (
+                        "近 7 日实扣 ÷ 同期 token（请求日志重启后为空，"
+                        "仅平台均价，未按模型细分）"
+                    )
         else:
             platform_rate, platform_samples, platform_tokens = _credit_rate(rows)
             first_at = min((_estimate_at(r) for r in rows if _estimate_at(r)), default=0.0)
@@ -5262,6 +5348,33 @@ def estimate_snapshot(force=False):
                 priced_tokens += tokens
             if priced_tokens > 0 and weighted > 0:
                 trae_anchor = platform_rate / (weighted / priced_tokens)
+
+        # 小浣熊：目录里的 credits 是官方模型倍率（x0.75 / x0.25 / x1）。
+        # 平台均价由唯一关联账单实测；其余模型没有逐请求账单时，用官方倍率
+        # 从实测均价锚定，既保留模型价差，又不给一个脱离实扣的假单价。
+        raccoon_anchor = None
+        if name == "raccoon" and platform_rate is not None:
+            factors = {}
+            for entry in catalog:
+                if entry["platform"] != "raccoon":
+                    continue
+                mult = _row_multiplier("raccoon", entry.get("row") or {})
+                if mult and mult.get("factor") is not None:
+                    factors[entry["public"]] = float(mult["factor"])
+            weighted = 0.0
+            priced_tokens = 0.0
+            for model_name, model_rows in by_model.items():
+                factor = factors.get(model_name)
+                if factor is None or factor <= 0:
+                    continue
+                tokens = sum(_num(r.get("total_tokens") or r.get("total"))
+                             for r in model_rows)
+                if tokens <= 0:
+                    continue
+                weighted += factor * tokens
+                priced_tokens += tokens
+            if priced_tokens > 0 and weighted > 0:
+                raccoon_anchor = platform_rate / (weighted / priced_tokens)
 
         models = []
         for entry in catalog:
@@ -5346,6 +5459,41 @@ def estimate_snapshot(force=False):
                         note = "累计实扣样本不足，无法锚定"
                     else:
                         note = "该模型无官方消费倍率，暂不估算"
+            elif name == "raccoon":
+                if mrate is not None:
+                    rate = mrate
+                    source = "measured"
+                    samples = msamples
+                    sample_tokens = int(mtokens)
+                    sample_hours = mhours
+                    note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
+                else:
+                    mult = _row_multiplier("raccoon", entry.get("row") or {})
+                    factor = (float(mult["factor"])
+                              if mult and mult.get("factor") is not None else None)
+                    if factor is not None and factor <= 0:
+                        samples = len(mrows)
+                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                                                for r in mrows))
+                        sample_hours = mhours
+                        note = "官方倍率 x0（限免），不计积分"
+                    elif factor is not None and raccoon_anchor is not None:
+                        rate = factor * raccoon_anchor
+                        source = "anchored"
+                        samples = len(mrows)
+                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                                                for r in mrows))
+                        sample_hours = mhours
+                        note = (f"官方倍率 x{factor} × 平台实测均价锚定"
+                                f"（k={raccoon_anchor:.4f}）")
+                    elif factor is not None:
+                        samples = len(mrows)
+                        sample_tokens = int(sum(_num(r.get("total_tokens") or r.get("total"))
+                                                for r in mrows))
+                        sample_hours = mhours
+                        note = "平台样本不足，无法锚定"
+                    else:
+                        note = "该模型无官方倍率，暂不估算"
             elif mrate is not None:
                 rate = mrate
                 source = "measured"
@@ -5371,12 +5519,31 @@ def estimate_snapshot(force=False):
                 "balance_scope": scope,
                 "note": note,
             })
+        if name == "raccoon" and platform_rate is not None and not any(
+                m["rate_per_mtok"] is not None for m in models):
+            # 请求日志缺失时没有逐模型样本；补一个平台均价行，让总览能回答
+            # 「这些积分还能跑多少 token」，并明确写清不是按模型拆出来的。
+            est = (int(balance / platform_rate * 1_000_000)
+                   if balance is not None else None)
+            models.append({
+                "model": "平台均价（近 7 日）",
+                "rate_per_mtok": round(platform_rate, 4),
+                "rate_source": platform_source,
+                "samples": platform_samples,
+                "sample_tokens": int(platform_tokens),
+                "sample_hours": platform_hours,
+                "est_tokens": est,
+                "model_balance": (round(balance, 2) if balance is not None else None),
+                "balance_scope": "全平台",
+                "note": "近 7 日实扣 ÷ 同期 token；请求日志重启后为空，未按模型细分",
+            })
         models.sort(key=lambda m: (m["est_tokens"] is None, -(m["est_tokens"] or 0), m["model"]))
         item["models"] = models
         out.append(item)
     data = {"ok": True, "generated_at": int(now),
             "sample_basis": ("按模型 Σ实扣 ÷ Σtoken；千问用短样本相对价 × 钱包实测均价锚定；"
-                             "Trae 用累计实扣计数器增量 ÷ 同期 token，再按官方消费倍率分配到各模型"),
+                             "Trae 用累计实扣计数器增量 ÷ 同期 token，再按官方消费倍率分配到各模型；"
+                             "小浣熊请求日志缺失时用近 7 日积分账本 ÷ 同期 token 给平台均价兜底"),
             "unit_note": ("各平台「分/Mtok」的分是平台自有积分单位，"
                           "跨平台的单价与余额都不可直接比较大小"),
             "platforms": out}
