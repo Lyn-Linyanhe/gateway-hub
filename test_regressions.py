@@ -1219,6 +1219,28 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(by['sn-kimi-k3-1-pro']['rate_source'],'anchored')
         self.assertEqual(by['sn-kimi-k3-1-pro']['rate_per_mtok'],round(base,4))
 
+    def test_raccoon_aggregate_rate_uses_spent_and_recent_tokens(self):
+        now=time.time()
+        day1=time.strftime('%Y-%m-%d',time.localtime(now-86400))
+        day2=time.strftime('%Y-%m-%d',time.localtime(now-2*86400))
+        old=time.strftime('%Y-%m-%d',time.localtime(now-8*86400))
+        scope=isolated(ROOT/'router.py',{'_raccoon_aggregate_rate'},
+            {'time':time,'_known_num':self.ns['_known_num'],
+             '_iso_epoch':self.ns['_iso_epoch'],
+             '_raccoon_points_audit':lambda up:{
+                 'acct-a':{'spent_7d':100.0},'acct-b':{'spent_7d':100.0}},
+             '_raccoon_usage_snapshot':lambda up:{'days':[
+                 {'date':day1,'total_tokens':1_000_000},
+                 {'date':day2,'total_tokens':1_000_000},
+                 {'date':old,'total_tokens':9_000_000}]}})
+        result=scope['_raccoon_aggregate_rate']({'name':'raccoon'},now=now)
+        self.assertEqual(result['spent'],200.0)
+        self.assertEqual(result['tokens'],2_000_000)
+        self.assertEqual(result['days'],2)
+        self.assertEqual(result['rate'],100.0)
+        scope['_raccoon_points_audit']=lambda up:{'acct-a':{'spent_7d':0}}
+        self.assertIsNone(scope['_raccoon_aggregate_rate']({'name':'raccoon'},now=now))
+
     def test_raccoon_response_id_requires_success(self):
         scope = isolated(ROOT / "router.py", {"_raccoon_response_id"}, {"json": json})
         self.assertEqual(scope["_raccoon_response_id"](500, {}, b'{"id":"req"}'), "")
