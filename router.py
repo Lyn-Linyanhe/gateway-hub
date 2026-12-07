@@ -5220,8 +5220,13 @@ def estimate_snapshot(force=False):
         except Exception as exc:
             rows = []
             item["usage_error"] = type(exc).__name__
+        raccoon_seen = {}
         if name == "raccoon":
-            # 账单只补齐逐请求实扣来源；之后与 WorkBuddy 共用同一计价流程。
+            # 过滤前先记下每个模型「有请求但没配上账单」的数量，供模型行
+            # 说明用；过滤后只剩可计价样本。
+            for r in rows:
+                model = _estimate_public_model(name, r.get("resolved_model") or r.get("model"))
+                raccoon_seen[model] = raccoon_seen.get(model, 0) + 1
             rows = [r for r in rows if r.get("credit_source") == "matched_bill"
                     and r.get("credit") is not None]
 
@@ -5368,6 +5373,11 @@ def estimate_snapshot(force=False):
             sample_tokens = 0
             sample_hours = None
             note = "样本不足，暂不估算"
+            if name == "raccoon" and raccoon_seen.get(public):
+                # 有请求但没配上账单：账单按账号只取最近 200 条，模型近期没被
+                # 调用时两者时间窗不重叠。如实说明，别让人以为是引擎坏了。
+                note = ("有 %d 条请求但未配上账单（账单只取最近 200 条，"
+                        "该模型近期未调用），暂不估算" % raccoon_seen[public])
             if name == "qwenwork":
                 spec = _qwen_sample(entry["upstream"], public)
                 if spec and qwen_anchor is not None:
