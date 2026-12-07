@@ -1156,6 +1156,25 @@ class GatewayTests(unittest.TestCase):
             self.assertIsNone(model['est_tokens'])
             self.assertIn('样本不足', model['note'])
 
+    def test_trae_dominant_model_uses_measured_platform_rate(self):
+        """单一模型占绝对多数 token 时，用实测平台均价代表它，不造伪模型。"""
+        scope=isolated(ROOT/'router.py',
+                       {'_estimate_model_entry','_credit_rate','_split_free_rows',
+                        '_estimate_at'},
+                       {'_num':self.ns['_num'],'_known_num':self.ns['_known_num'],
+                        '_split_free_rows':self.ns['_split_free_rows'],
+                        '_credit_rate':self.ns['_credit_rate'],
+                        '_estimate_at':self.ns['_estimate_at']})
+        entry=scope['_estimate_model_entry'](
+            'trae','DeepSeek-V4.1-Flash','DeepSeek-V4.1-Flash',[],100,'仅国内',
+            dominant={'model':'DeepSeek-V4.1-Flash','share':0.996,'rate':7.5,
+                      'samples':2,'sample_tokens':200000,'sample_hours':3.0})
+        self.assertEqual(entry['rate_per_mtok'],7.5)
+        self.assertEqual(entry['rate_source'],'measured_dominant')
+        self.assertEqual(entry['sample_tokens'],200000)
+        self.assertIn('99.60%',entry['note'])
+        self.assertIn('未按官方倍率拆分',entry['note'])
+
     def test_trae_multiplier(self):
         self.assertEqual(self.ns['_row_multiplier']('trae', {'consumption_rate': 0.78}),
                          {'factor': 0.78})

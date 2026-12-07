@@ -5218,7 +5218,7 @@ ESTIMATE_EXCLUDED = set()
 
 def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
                           now=None, catalog=None, qwen_anchor=None,
-                          raccoon_seen=None, realm=None):
+                          raccoon_seen=None, realm=None, dominant=None):
     """单个模型（或双区模型的单区）的单价与余量估算。
 
     抽成独立函数是因为双区同名模型要按区各算一份：同一个 id 在国内和国际
@@ -5276,6 +5276,17 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         sample_tokens = int(mtokens)
         sample_hours = mhours
         note = f"按最近 {msamples} 条扣费样本：Σ实扣 ÷ Σtoken"
+    elif dominant and public == dominant.get("model"):
+        # Trae 没有逐请求 credit，但若某个模型占了全平台绝大多数 token，
+        # 平台实扣÷token 就基本等于这个模型的单价。这是实测 token 占比，
+        # 不是官方倍率推算；占比不够时不冒充模型价。
+        rate = dominant["rate"]
+        source = "measured_dominant"
+        samples = dominant.get("samples") or 0
+        sample_tokens = int(dominant.get("sample_tokens") or 0)
+        sample_hours = dominant.get("sample_hours")
+        note = ("全平台实扣 ÷ 同期 token；该模型占 %.2f%% token，"
+                "未按官方倍率拆分" % (dominant["share"] * 100))
     if free_tokens > 0:
         # 限免请求不计价，但必须让人知道预测是「按收费期单价」算的；
         # 活动结束后同样的余额能跑的 token 会变少。
@@ -5507,6 +5518,29 @@ def estimate_snapshot(force=False):
             model = _estimate_public_model(name, r.get("resolved_model") or r.get("model"))
             by_model.setdefault(model, []).append(r)
 
+        # Trae 没有逐请求 credit；如果某个模型占全平台 token 的绝对多数，
+        # 用实测平台均价代表它，而不是造一行「平台均价」伪模型。
+        trae_dominant = None
+        if name == "trae" and platform_rate is not None:
+            total_tokens = sum(_num(r.get("total_tokens") or r.get("total"))
+                               for r in rows)
+            if total_tokens > 0:
+                model_name, model_tokens = max(
+                    ((m, sum(_num(r.get("total_tokens") or r.get("total"))
+                             for r in model_rows))
+                     for m, model_rows in by_model.items()),
+                    key=lambda pair: pair[1])
+                share = model_tokens / total_tokens
+                if share >= 0.99:
+                    trae_dominant = {
+                        "model": model_name,
+                        "share": share,
+                        "rate": platform_rate,
+                        "samples": platform_samples,
+                        "sample_tokens": platform_tokens,
+                        "sample_hours": platform_hours,
+                    }
+
         # 千问：用观测到的模型 token 结构，把短样本相对价整体缩放到钱包实测
         # 均价。这样各模型仍有相对差异，但总量与实际扣费一致。
         qwen_anchor = None
@@ -5574,7 +5608,8 @@ def estimate_snapshot(force=False):
                 entry_model = _estimate_model_entry(
                     name, public, label, vrows, vbalance, vscope,
                     now=now, catalog=catalog, qwen_anchor=qwen_anchor,
-                    raccoon_seen=raccoon_seen, realm=vrealm)
+                    raccoon_seen=raccoon_seen, realm=vrealm,
+                    dominant=trae_dominant)
                 models.append(entry_model)
         if name == "workbuddy":
             # 同一区里的多个模型共用同一份余额池：各自的「预计 token」是
