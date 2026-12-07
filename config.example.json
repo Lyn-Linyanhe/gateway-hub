@@ -16,6 +16,12 @@
       "initial_credits": 2000,
       "daily_checkin_credits": 100,
       "checkin_days": 20
+    },
+    "raccoon": {
+      "price_cny": 2,
+      "initial_credits": 9000,
+      "daily_checkin_credits": 0,
+      "checkin_days": 20
     }
   },
   "disabled_platforms": [],
