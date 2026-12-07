@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 新功能
+
+- 额度预估增加人民币性价比口径：config 新增 `account_purchase`（按平台配置买号价 `price_cny` 与初始积分 `initial_credits`），模型行输出 `rmb_per_mtok`（买号价 ÷ 初始积分 × 实测积分/Mtok）和 `tokens_per_cny`，看板在每个模型块显示 ¥/Mtok，平台头显示买号折算；另提供按 ¥/Mtok 升序的 `rmb_comparison`。只用于同一模型在不同平台或不同买号方案之间的比较；未配置采购信息时不出人民币字段，不拿官方充值价猜。
+
 ### 修复
 
 - 小浣熊余量评估不再因 xhx2api 重启而退化成「样本不足」：`/panel/api/requests` 只读内存环形缓冲（重启即空），网关现在同时读取 xhx2api 按日归档的 `data/requests/requests-*.jsonl`，合并去重后再与积分账单/请求关联表匹配。归档目录优先取 upstream 的 `request_archive`，否则从其 `-config` 的 `state_file` 推导。

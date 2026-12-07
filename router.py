@@ -4990,6 +4990,26 @@ def _split_free_rows(rows):
     return paid, free
 
 
+def _purchase_economics(platform):
+    """账号采购成本 → 元/积分，仅用于人民币换算。
+
+    上游的「积分」是各平台自有单位，跨平台不能直接比大小；只有先折成
+    人民币（采购价 ÷ 初始积分），再乘上实测的积分/Mtok，才能比较不同
+    平台/不同买号方案跑同一模型谁更便宜。采购信息来自 config 的
+    account_purchase，缺失就不出人民币字段，不拿官方充值价猜。
+    """
+    raw = (CONFIG.get("account_purchase") or {}).get(platform)
+    if not isinstance(raw, dict):
+        return None
+    price = _known_num(raw.get("price_cny", raw.get("price")))
+    credits = _known_num(raw.get("initial_credits", raw.get("credits")))
+    if price is None or credits is None or price <= 0 or credits <= 0:
+        return None
+    return {"price_cny": round(price, 4),
+            "initial_credits": round(credits, 2),
+            "rmb_per_credit": price / credits}
+
+
 def _wallet_rate(rows, history):
     """钱包快照差 ÷ 同期 token → (分/Mtok, 账号数, 样本 token, 覆盖小时)。
 
@@ -5243,6 +5263,14 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         note = "余额待测，暂不估算"
     elif rate is not None:
         est = int(model_balance / rate * 1_000_000)
+    purchase_fn = globals().get("_purchase_economics")
+    purchase = purchase_fn(name) if callable(purchase_fn) else None
+    rmb_per_mtok = None
+    tokens_per_cny = None
+    if purchase and rate is not None:
+        rmb_per_mtok = rate * purchase["rmb_per_credit"]
+        if rmb_per_mtok > 0:
+            tokens_per_cny = int(1_000_000 / rmb_per_mtok)
     return {
         "model": label,
         "rate_per_mtok": (round(rate, 4) if rate is not None else None),
@@ -5256,6 +5284,11 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         "balance_scope": scope,
         "note": note,
         "free_tokens": free_tokens,
+        # 人民币口径：采购价 ÷ 初始积分 × 实测积分/Mtok。只对同一模型的
+        # 不同买号方案/平台有意义，不能跨模型当能力或性价比结论。
+        "rmb_per_mtok": (round(rmb_per_mtok, 6)
+                         if rmb_per_mtok is not None else None),
+        "tokens_per_cny": tokens_per_cny,
     }
 
 
@@ -5326,6 +5359,8 @@ def estimate_snapshot(force=False):
                 # 各平台的「分」是平台自有积分单位，彼此不可比：小浣熊 1 点 ≈ 2.1 万
                 # token，WorkBuddy 1 分 ≈ 67 万 token，数值大小没有跨平台含义。
                 "balance_unit": PLATFORM_BALANCE_UNIT.get(name, "积分")}
+        purchase_fn = globals().get("_purchase_economics")
+        item["purchase"] = purchase_fn(name) if callable(purchase_fn) else None
         try:
             rows = _estimate_rows(up)
         except Exception as exc:
@@ -5509,6 +5544,13 @@ def estimate_snapshot(force=False):
             else:
                 label = "平台均价（实测）"
                 note = "平台实测均价；逐模型样本不足，未做模型拆分"
+            purchase = item.get("purchase") or {}
+            rmb_per_mtok = None
+            tokens_per_cny = None
+            if purchase.get("rmb_per_credit"):
+                rmb_per_mtok = platform_rate * purchase["rmb_per_credit"]
+                if rmb_per_mtok > 0:
+                    tokens_per_cny = int(1_000_000 / rmb_per_mtok)
             models.append({
                 "model": label,
                 "rate_per_mtok": round(platform_rate, 4),
@@ -5520,17 +5562,39 @@ def estimate_snapshot(force=False):
                 "model_balance": (round(balance, 2) if balance is not None else None),
                 "balance_scope": "全平台",
                 "note": note,
+                "free_tokens": 0,
+                "rmb_per_mtok": (round(rmb_per_mtok, 6)
+                                 if rmb_per_mtok is not None else None),
+                "tokens_per_cny": tokens_per_cny,
             })
         models.sort(key=lambda m: (m["est_tokens"] is None, -(m["est_tokens"] or 0), m["model"]))
         item["models"] = models
         out.append(item)
+    comparison = []
+    for platform in out:
+        for model in platform.get("models") or []:
+            if model.get("rmb_per_mtok") is None:
+                continue
+            comparison.append({
+                "platform": platform["name"],
+                "model": model["model"],
+                "rmb_per_mtok": model["rmb_per_mtok"],
+                "rate_per_mtok": model["rate_per_mtok"],
+                "samples": model.get("samples"),
+                "balance_scope": model.get("balance_scope"),
+            })
+    comparison.sort(key=lambda row: (row["rmb_per_mtok"],
+                                     row["platform"], row["model"]))
     data = {"ok": True, "generated_at": int(now),
             "sample_basis": ("按模型 Σ实扣 ÷ Σtoken；千问用短样本相对价 × 钱包实测均价锚定；"
                              "Trae 只用累计实扣计数器增量 ÷ 同期 token 的平台均价，"
                              "官方倍率不参与模型单价推算；小浣熊只认唯一账单关联的逐请求实扣，"
                              "模型无样本时保持待测，请求日志缺失时用近 7 日账本给平台均价兜底"),
             "unit_note": ("各平台「分/Mtok」的分是平台自有积分单位，"
-                          "跨平台的单价与余额都不可直接比较大小"),
+                          "跨平台的单价与余额都不可直接比较大小；"
+                          "¥/Mtok 按 config 的 account_purchase（买号价 ÷ 初始积分）折算，"
+                          "仅用于同一模型的不同平台/买号方案比较"),
+            "rmb_comparison": comparison,
             "platforms": out}
     with _estimate_lock:
         _estimate_cache.update(ts=now, data=data)

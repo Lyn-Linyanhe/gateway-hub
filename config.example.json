@@ -3,6 +3,10 @@
   "api_key": "",
   "hide_pro_locked": true,
   "wb_dual_prefer": "auto",
+  "account_purchase": {
+    "workbuddy": {"price_cny": 6, "initial_credits": 2000},
+    "trae": {"price_cny": 4, "initial_credits": 2000}
+  },
   "disabled_platforms": [],
   "upstreams": [
     {

@@ -74,6 +74,7 @@ class GatewayTests(unittest.TestCase):
             "_rewrite_sse_model", "_rewrite_sse_chunks", "forward", "_action_status", "Handler",
             "_num", "_known_num", "_checkin_tally", "_wb_route_realm", "_wb_usable_realms",
             "estimate_snapshot", "_estimate_model_entry", "_credit_rate", "_wallet_rate", "_split_free_rows",
+            "_purchase_economics",
             "_read_wallet_history", "_estimate_public_model", "_qwen_sample",
             "_row_multiplier", "normalize_wb", "normalize_qoder", "_wb_account_realms",
             "_wb_pool_fetch", "_wb_dual_prefer", "normalize_raccoon", "_shanghai_today",
@@ -401,10 +402,13 @@ class GatewayTests(unittest.TestCase):
         self.assertIn('暂不估算',model['note'])
 
     def estimate(self, accounts, rows=(), history=(), platform='qwenwork',
-                 catalog=None):
+                 catalog=None, purchase=None):
+        conf={'upstreams':[{'name':platform}]}
+        if purchase is not None:
+            conf['account_purchase']={platform:purchase}
         self.ns.update(
             _estimate_lock=threading.Lock(), _estimate_cache={'data':None}, ESTIMATE_TTL=120,
-            CONFIG={'upstreams':[{'name':platform}]},
+            CONFIG=conf,
             public_catalog=lambda: catalog or [
                 {'platform':platform,'public':'pro','upstream':'pro','row':{}}],
             platform_status=lambda _: {'health':True,'accounts':accounts},
@@ -478,6 +482,49 @@ class GatewayTests(unittest.TestCase):
         paid, free=self.ns['_split_free_rows'](
             [{'total_tokens':10,'credit':None},{'total_tokens':10,'credit':0}])
         self.assertEqual((len(paid),len(free)),(0,1))
+
+    def test_purchase_cost_converts_to_rmb_per_mtok(self):
+        """买号价 ÷ 初始积分 × 实测积分/Mtok = 人民币/Mtok。"""
+        now=time.time()
+        rows=[
+            {'created_at':now-30,'model':'ds','total_tokens':1000,'credit':2},
+            {'created_at':now-20,'model':'ds','total_tokens':1000,'credit':1},
+            {'created_at':now-10,'model':'ds','total_tokens':1000,'credit':1},
+        ]
+        item=self.estimate([{'enabled':True,'remain':120,'realm':'cn'}], rows,
+                           platform='workbuddy',
+                           catalog=[{'platform':'workbuddy','public':'ds',
+                                     'upstream':'ds','row':{}}],
+                           purchase={'price_cny':6,'initial_credits':2000})
+        model=item['models'][0]
+        # 4 积分 / 3000 token = 1333.33 分/Mtok；× (6/2000 元/分) = 4 元/Mtok。
+        self.assertEqual(model['rate_per_mtok'],round(4/3000*1_000_000,4))
+        self.assertEqual(model['rmb_per_mtok'],4.0)
+        self.assertEqual(model['tokens_per_cny'],250_000)
+        self.assertEqual(item['purchase']['rmb_per_credit'],0.003)
+        data=self.ns['estimate_snapshot'](True)
+        self.assertEqual(data['rmb_comparison'][0]['rmb_per_mtok'],4.0)
+        # 没配置采购价时不出人民币字段，不拿官方价猜。
+        item=self.estimate([{'enabled':True,'remain':120,'realm':'cn'}], rows,
+                           platform='workbuddy',
+                           catalog=[{'platform':'workbuddy','public':'ds',
+                                     'upstream':'ds','row':{}}])
+        self.assertIsNone(item['models'][0]['rmb_per_mtok'])
+        self.assertIsNone(item['purchase'])
+        data=self.ns['estimate_snapshot'](True)
+        self.assertEqual(data['rmb_comparison'],[])
+
+    def test_purchase_economics_rejects_incomplete_values(self):
+        scope=isolated(ROOT/'router.py',{'_purchase_economics'},
+                       {'CONFIG':{'account_purchase':{
+                           'ok':{'price_cny':6,'initial_credits':2000},
+                           'zero':{'price_cny':0,'initial_credits':2000},
+                           'missing':{'price_cny':6}}},
+                        '_known_num':self.ns['_known_num']})
+        self.assertEqual(scope['_purchase_economics']('ok')['rmb_per_credit'],0.003)
+        self.assertIsNone(scope['_purchase_economics']('zero'))
+        self.assertIsNone(scope['_purchase_economics']('missing'))
+        self.assertIsNone(scope['_purchase_economics']('absent'))
 
     def test_dual_realm_model_splits_into_two_rows(self):
         """双区同名模型按区各出一行：单价与余额不能跨区混用。"""
@@ -4158,6 +4205,10 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  run("EST_CACHE={ts:Date.now(),data:{platforms:[{name:'qwenwork',balance:100,known:1,total:1,models:[{model:'qwen4-max',rate_per_mtok:51.02,rate_source:'anchored',est_tokens:1960015,note:'短样本相对价 × 钱包实测均价锚定',samples:3,sample_tokens:1000000,sample_hours:24}]}]}};renderEstimate()");
  assert.match(el('overview-estimate').innerHTML,/1\.96M/);
  assert.doesNotMatch(el('overview-estimate').innerHTML,/全未命中下限|乐观/);
+ // 买号成本折算：平台头展示采购价，模型块展示 ¥/Mtok。
+ run("EST_CACHE={ts:Date.now(),data:{platforms:[{name:'workbuddy',balance:100,known:1,total:1,purchase:{price_cny:6,initial_credits:2000,rmb_per_credit:0.003},models:[{model:'ds',rate_per_mtok:51.02,est_tokens:1960015,rmb_per_mtok:0.15306,tokens_per_cny:6532010,note:'x',samples:3}]}]}};renderEstimate()");
+ assert.match(el('overview-estimate').innerHTML,/买号 ¥6/);
+ assert.match(el('overview-estimate').innerHTML,/¥0\.1531/);
  // Manual refresh must force the estimate; the 30s auto refresh must keep the 5-minute cache.
  let estimateCalls=[];
  fetchImpl=async p=>{
