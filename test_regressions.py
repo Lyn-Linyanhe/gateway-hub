@@ -584,6 +584,35 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(intl['free_tokens'],9000)
         self.assertIn('限免',intl['note'])
 
+    def test_shared_balance_pool_is_annotated(self):
+        """同一区多个模型共用余额时，预计 token 要标明是独占上限。"""
+        now=time.time()
+        rows=[]
+        for model in ('ds','mm'):
+            rows += [{'created_at':now-i,'model':model,'total_tokens':1000,
+                      'credit':1,'realm':'cn'} for i in (40,30,20)]
+        scope=self.ns
+        scope.update(
+            _estimate_lock=threading.Lock(), _estimate_cache={'data':None},
+            ESTIMATE_TTL=120,
+            CONFIG={'upstreams':[{'name':'workbuddy'}]},
+            public_catalog=lambda: [
+                {'platform':'workbuddy','public':m,'upstream':m,'row':{}}
+                for m in ('ds','mm')],
+            platform_status=lambda _: {'health':True,'accounts':[
+                {'enabled':True,'remain':1000,'realm':'cn'}]},
+            _estimate_rows=lambda _: list(rows),
+            _estimate_at=lambda r:r['created_at'],
+            _model_hidden=lambda *_:False,
+            _wb_usable_realms=lambda _:['cn'])
+        models=scope['estimate_snapshot'](True)['platforms'][0]['models']
+        self.assertEqual(len(models),2)
+        for m in models:
+            self.assertIsNotNone(m['est_tokens'])
+            self.assertIn('共用同一份余额',m['note'])
+            # 两个模型各自报「独占 1000 分能跑多少」，不能相加。
+            self.assertEqual(m['model_balance'],1000.0)
+
     def test_qwen_model_without_sample_price_is_unknown(self):
         now=time.time()
         rows=[{'created_at':now-3600,'account_name':'a','total_tokens':5_000_000}]
