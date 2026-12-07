@@ -4990,13 +4990,17 @@ def _split_free_rows(rows):
     return paid, free
 
 
-def _purchase_economics(platform):
-    """账号采购成本 → 元/积分，仅用于人民币换算。
+def _purchase_economics(platform, realm=None):
+    """账号采购成本 → 元/积分，含可选的每日签到折算。
 
     上游的「积分」是各平台自有单位，跨平台不能直接比大小；只有先折成
     人民币（采购价 ÷ 初始积分），再乘上实测的积分/Mtok，才能比较不同
-    平台/不同买号方案跑同一模型谁更便宜。采购信息来自 config 的
-    account_purchase，缺失就不出人民币字段，不拿官方充值价猜。
+    平台/不同买号方案跑同一模型谁更便宜。
+
+    签到会把分母做大：`initial_credits + daily_checkin_credits × checkin_days`。
+    `daily_checkin_credits` 可以是数字（全平台）或按区映射（WorkBuddy 国内
+    100/天、国际没有签到则填 0）。默认按 30 天折算，只是展示口径；账号实际
+    能用多少天、积分是否提前过期，仍决定真实成本。
     """
     raw = (CONFIG.get("account_purchase") or {}).get(platform)
     if not isinstance(raw, dict):
@@ -5005,9 +5009,25 @@ def _purchase_economics(platform):
     credits = _known_num(raw.get("initial_credits", raw.get("credits")))
     if price is None or credits is None or price <= 0 or credits <= 0:
         return None
+    daily = raw.get("daily_checkin_credits", raw.get("daily_credits"))
+    if isinstance(daily, dict):
+        daily = daily.get(realm or "", daily.get("default", 0))
+    daily = _known_num(daily) or 0
+    if daily < 0:
+        daily = 0
+    days = _known_num(raw.get("checkin_days"))
+    if days is None or days <= 0:
+        days = 30
+    effective_credits = credits + daily * days
+    if effective_credits <= 0:
+        effective_credits = credits
     return {"price_cny": round(price, 4),
             "initial_credits": round(credits, 2),
-            "rmb_per_credit": price / credits}
+            "rmb_per_credit": price / credits,
+            "daily_checkin_credits": round(daily, 2),
+            "checkin_days": int(days),
+            "effective_credits": round(effective_credits, 2),
+            "effective_rmb_per_credit": price / effective_credits}
 
 
 def _wallet_rate(rows, history):
@@ -5190,7 +5210,7 @@ ESTIMATE_EXCLUDED = set()
 
 def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
                           now=None, catalog=None, qwen_anchor=None,
-                          raccoon_seen=None):
+                          raccoon_seen=None, realm=None):
     """单个模型（或双区模型的单区）的单价与余量估算。
 
     抽成独立函数是因为双区同名模型要按区各算一份：同一个 id 在国内和国际
@@ -5264,13 +5284,18 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
     elif rate is not None:
         est = int(model_balance / rate * 1_000_000)
     purchase_fn = globals().get("_purchase_economics")
-    purchase = purchase_fn(name) if callable(purchase_fn) else None
+    purchase = purchase_fn(name, realm) if callable(purchase_fn) else None
     rmb_per_mtok = None
     tokens_per_cny = None
+    rmb_checkin = None
+    tokens_checkin = None
     if purchase and rate is not None:
         rmb_per_mtok = rate * purchase["rmb_per_credit"]
         if rmb_per_mtok > 0:
             tokens_per_cny = int(1_000_000 / rmb_per_mtok)
+        rmb_checkin = rate * purchase["effective_rmb_per_credit"]
+        if rmb_checkin > 0:
+            tokens_checkin = int(1_000_000 / rmb_checkin)
     return {
         "model": label,
         "rate_per_mtok": (round(rate, 4) if rate is not None else None),
@@ -5289,6 +5314,12 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         "rmb_per_mtok": (round(rmb_per_mtok, 6)
                          if rmb_per_mtok is not None else None),
         "tokens_per_cny": tokens_per_cny,
+        # 含每日签到：分母加上 daily_checkin_credits × checkin_days。
+        "rmb_per_mtok_checkin": (round(rmb_checkin, 6)
+                                 if rmb_checkin is not None else None),
+        "tokens_per_cny_checkin": tokens_checkin,
+        "daily_checkin_credits": (purchase or {}).get("daily_checkin_credits"),
+        "checkin_days": (purchase or {}).get("checkin_days"),
     }
 
 
@@ -5520,14 +5551,18 @@ def estimate_snapshot(force=False):
                         sub,
                         realm_balances.get(realm),
                         "仅国内" if realm == "cn" else "仅国际",
+                        realm,
                     ))
             else:
-                variants.append((public, mrows, model_balance, scope))
-            for label, vrows, vbalance, vscope in variants:
+                variants.append((
+                    public, mrows, model_balance, scope,
+                    realms[0] if name == "workbuddy" and len(realms) == 1 else None,
+                ))
+            for label, vrows, vbalance, vscope, vrealm in variants:
                 entry_model = _estimate_model_entry(
                     name, public, label, vrows, vbalance, vscope,
                     now=now, catalog=catalog, qwen_anchor=qwen_anchor,
-                    raccoon_seen=raccoon_seen)
+                    raccoon_seen=raccoon_seen, realm=vrealm)
                 models.append(entry_model)
         if name in ("raccoon", "trae") and platform_rate is not None and not any(
                 m["rate_per_mtok"] is not None for m in models):
@@ -5547,10 +5582,16 @@ def estimate_snapshot(force=False):
             purchase = item.get("purchase") or {}
             rmb_per_mtok = None
             tokens_per_cny = None
+            rmb_checkin = None
+            tokens_checkin = None
             if purchase.get("rmb_per_credit"):
                 rmb_per_mtok = platform_rate * purchase["rmb_per_credit"]
                 if rmb_per_mtok > 0:
                     tokens_per_cny = int(1_000_000 / rmb_per_mtok)
+            if purchase.get("effective_rmb_per_credit"):
+                rmb_checkin = platform_rate * purchase["effective_rmb_per_credit"]
+                if rmb_checkin > 0:
+                    tokens_checkin = int(1_000_000 / rmb_checkin)
             models.append({
                 "model": label,
                 "rate_per_mtok": round(platform_rate, 4),
@@ -5566,6 +5607,11 @@ def estimate_snapshot(force=False):
                 "rmb_per_mtok": (round(rmb_per_mtok, 6)
                                  if rmb_per_mtok is not None else None),
                 "tokens_per_cny": tokens_per_cny,
+                "rmb_per_mtok_checkin": (round(rmb_checkin, 6)
+                                         if rmb_checkin is not None else None),
+                "tokens_per_cny_checkin": tokens_checkin,
+                "daily_checkin_credits": purchase.get("daily_checkin_credits"),
+                "checkin_days": purchase.get("checkin_days"),
             })
         models.sort(key=lambda m: (m["est_tokens"] is None, -(m["est_tokens"] or 0), m["model"]))
         item["models"] = models
@@ -5579,6 +5625,7 @@ def estimate_snapshot(force=False):
                 "platform": platform["name"],
                 "model": model["model"],
                 "rmb_per_mtok": model["rmb_per_mtok"],
+                "rmb_per_mtok_checkin": model.get("rmb_per_mtok_checkin"),
                 "rate_per_mtok": model["rate_per_mtok"],
                 "samples": model.get("samples"),
                 "balance_scope": model.get("balance_scope"),
@@ -5593,6 +5640,7 @@ def estimate_snapshot(force=False):
             "unit_note": ("各平台「分/Mtok」的分是平台自有积分单位，"
                           "跨平台的单价与余额都不可直接比较大小；"
                           "¥/Mtok 按 config 的 account_purchase（买号价 ÷ 初始积分）折算，"
+                          "「含签到」再按每日签到积分 × checkin_days 摊薄；"
                           "仅用于同一模型的不同平台/买号方案比较"),
             "rmb_comparison": comparison,
             "platforms": out}

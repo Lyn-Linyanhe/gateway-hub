@@ -4,8 +4,18 @@
   "hide_pro_locked": true,
   "wb_dual_prefer": "auto",
   "account_purchase": {
-    "workbuddy": {"price_cny": 6, "initial_credits": 2000},
-    "trae": {"price_cny": 4, "initial_credits": 2000}
+    "workbuddy": {
+      "price_cny": 6,
+      "initial_credits": 2000,
+      "daily_checkin_credits": {"cn": 100, "intl": 0},
+      "checkin_days": 30
+    },
+    "trae": {
+      "price_cny": 4,
+      "initial_credits": 2000,
+      "daily_checkin_credits": 100,
+      "checkin_days": 30
+    }
   },
   "disabled_platforms": [],
   "upstreams": [

@@ -455,7 +455,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       </summary>
       <details class="section-help">
         <summary>查看计算口径</summary>
-        <p>WorkBuddy、小浣熊按同模型实扣积分除以 token 数估算，小浣熊只使用唯一关联的账单；Trae 只用累计实扣增量除以同期 token 数，官方倍率不参与模型单价推算。平台积分单位各异，不能直接比大小。人民币列按 config 的 account_purchase（买号价 ÷ 初始积分）折算，只用于同一模型的不同平台/买号方案比较。</p>
+        <p>WorkBuddy、小浣熊按同模型实扣积分除以 token 数估算，小浣熊只使用唯一关联的账单；Trae 只用累计实扣增量除以同期 token 数，官方倍率不参与模型单价推算。平台积分单位各异，不能直接比大小。人民币列按 config 的 account_purchase（买号价 ÷ 初始积分）折算，只用于同一模型的不同平台/买号方案比较；「含签到」按每日签到积分 × 30 天摊薄，账号实际寿命与积分过期仍会影响真实成本。</p>
       </details>
       <div id="overview-estimate" class="est-list"><div class="empty">加载中…</div></div>
       <div class="sub" id="overview-estimate-note" style="margin-top:8px"></div>
@@ -4009,7 +4009,7 @@ function renderEstimate(){
     const models=(p.models||[]);
     const purchase=p.purchase||{};
     const purchaseText=(purchase.price_cny!=null&&purchase.initial_credits)
-      ? `买号 ¥${fmt(purchase.price_cny)}/${fmt(purchase.initial_credits)}${esc(p.balance_unit||'分')} · ¥${Number(purchase.rmb_per_credit).toFixed(4)}/${esc(p.balance_unit||'分')}`
+      ? `买号 ¥${fmt(purchase.price_cny)}/${fmt(purchase.initial_credits)}${esc(p.balance_unit||'分')} · ¥${Number(purchase.rmb_per_credit).toFixed(4)}/${esc(p.balance_unit||'分')}${purchase.daily_checkin_credits?` · 签到 ${fmt(purchase.daily_checkin_credits)}/天×${purchase.checkin_days||30}`:''}`
       : '';
     const priced=models.filter(m=>m.rate_per_mtok!=null);
     const unpriced=models.filter(m=>m.rate_per_mtok==null);
@@ -4028,6 +4028,7 @@ function renderEstimate(){
           <span class="est-rate">${Number(m.rate_per_mtok).toFixed(2)} <span class="est-unit">${esc(p.balance_unit||'分')}/Mtok</span></span>
         </div>
         ${m.rmb_per_mtok!=null?`<div class="est-tile-meta"><span class="est-rate">¥${Number(m.rmb_per_mtok).toFixed(4)} <span class="est-unit">/Mtok</span></span>${m.tokens_per_cny?`<span class="est-unit">¥1 ≈ ${fmtTok(m.tokens_per_cny)} tok</span>`:''}</div>`:''}
+        ${m.rmb_per_mtok_checkin!=null&&m.rmb_per_mtok_checkin!==m.rmb_per_mtok?`<div class="est-tile-meta"><span class="est-rate">含签到${m.checkin_days||30}天 ¥${Number(m.rmb_per_mtok_checkin).toFixed(4)} <span class="est-unit">/Mtok</span></span></div>`:''}
         ${detail?`<div class="est-tile-meta est-dim">${esc(detail)}</div>`:''}
         ${m.balance_scope?`<div class="est-tile-meta est-dim">${esc(m.balance_scope)}${usable!=null?` · 可用 ${fmt(usable)}`:''}</div>`:''}
       </div>`;
