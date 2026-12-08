@@ -7,8 +7,12 @@
     "workbuddy": {
       "price_cny": 6,
       "initial_credits": 2000,
-      "realms": ["cn"],
-      "daily_checkin_credits": {"cn": 100},
+      "realms": [
+        "cn"
+      ],
+      "daily_checkin_credits": {
+        "cn": 100
+      },
       "checkin_days": 20
     },
     "trae": {
@@ -87,5 +91,34 @@
   "automation_daily": {
     "enabled": true,
     "time": "09:00"
+  },
+  "official_pricing": {
+    "note": "官方 API 三档价，元/百万 token；用于额度预估里的「官方倍率」对比。band 可标 peak/offpeak。",
+    "source": "DeepSeek api-docs.deepseek.com；MiniMax platform.minimax.cn",
+    "models": {
+      "deepseek-v4.1-flash": {
+        "currency": "CNY",
+        "unit": 1000000,
+        "cache_hit": 0.04,
+        "cache_miss": 2.0,
+        "output": 8.0,
+        "band": "peak"
+      },
+      "deepseek-v4.1-flash-offpeak": {
+        "currency": "CNY",
+        "unit": 1000000,
+        "cache_hit": 0.02,
+        "cache_miss": 1.0,
+        "output": 4.0,
+        "band": "offpeak"
+      },
+      "minimax-m4": {
+        "currency": "CNY",
+        "unit": 1000000,
+        "cache_hit": 0.3,
+        "cache_miss": 5.0,
+        "output": 20.0
+      }
+    }
   }
 }

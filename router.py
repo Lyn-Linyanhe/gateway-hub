@@ -5346,6 +5346,86 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
     }
 
 
+def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
+    """按同一批请求的真实 token 结构，算「我们 ÷ 官方 API」的倍率。
+
+    为什么用真实 token 而不是单价：官方是「缓存命中 / 未命中 / 输出」三档
+    分开计价，直接拿我们的「分/Mtok」和官方任何一档比都是错的。这里把每条
+    实测请求的 prompt / cached / completion 分别按官方三档价累加，得到同一
+    批流量在官方要花多少钱，再和我们的买号摊分成本相除。命中率因此天然
+    一致，不需要额外假设。
+
+    返回 None 的条件（宁可不出数，也不给假倍率）：
+    - config 没配 official_pricing
+    - 该模型没有官方价
+    - 没有可用的收费样本
+    - 没有采购价（无法折人民币）
+    """
+    table = CONFIG.get("official_pricing")
+    if not isinstance(table, dict):
+        return None
+    models = table.get("models")
+    if not isinstance(models, dict):
+        return None
+    base = str(public or "")
+    for suffix in ("（国内）", "（国际）"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    spec = None
+    for key in (base, str(model_label or "")):
+        candidate = models.get(key)
+        if isinstance(candidate, dict):
+            spec = candidate
+            break
+    if spec is None:
+        return None
+    try:
+        hit_price = float(spec.get("cache_hit"))
+        miss_price = float(spec.get("cache_miss"))
+        out_price = float(spec.get("output"))
+        unit = float(spec.get("unit") or 1_000_000)
+    except (TypeError, ValueError):
+        return None
+    if unit <= 0:
+        return None
+    if not mpaid or rate is None or not purchase:
+        return None
+    total_hit = total_miss = total_out = 0
+    for row in mpaid:
+        prompt = _num(row.get("prompt_tokens") or 0)
+        cached = _num(row.get("cached_tokens") or 0)
+        completion = _num(row.get("completion_tokens") or 0)
+        if cached > prompt:
+            cached = prompt
+        total_hit += cached
+        total_miss += max(0.0, prompt - cached)
+        total_out += completion
+    if total_hit + total_miss + total_out <= 0:
+        return None
+    official_cny = (total_hit / unit * hit_price
+                    + total_miss / unit * miss_price
+                    + total_out / unit * out_price)
+    if official_cny <= 0:
+        return None
+    our_cny = ((total_hit + total_miss + total_out) / 1_000_000 * rate
+               * purchase["effective_rmb_per_credit"])
+    return {
+        "official_cny": round(official_cny, 6),
+        "our_cny": round(our_cny, 6),
+        "ratio": round(our_cny / official_cny, 4),
+        "hit_tokens": int(total_hit),
+        "miss_tokens": int(total_miss),
+        "output_tokens": int(total_out),
+        "hit_rate": (round(total_hit / (total_hit + total_miss) * 100, 2)
+                     if (total_hit + total_miss) else None),
+        "band": spec.get("band"),
+        "unit": unit,
+        "prices": {"cache_hit": hit_price, "cache_miss": miss_price,
+                   "output": out_price},
+        "currency": spec.get("currency") or "CNY",
+    }
+
+
 def estimate_snapshot(force=False):
     """额度预估：每个平台、每个模型分别按实测有效单价（分/Mtok）估算。
 
@@ -5610,6 +5690,16 @@ def estimate_snapshot(force=False):
                     now=now, catalog=catalog, qwen_anchor=qwen_anchor,
                     raccoon_seen=raccoon_seen, realm=vrealm,
                     dominant=trae_dominant)
+                # 官方 API 对比：用同一批请求的真实 token 结构算倍率。
+                if name != "trae":
+                    mpaid_rows, _free = _split_free_rows(vrows)
+                else:
+                    mpaid_rows = [r for r in vrows
+                                  if not r.get("usage_missing")
+                                  and r.get("credit_reported") is True]
+                entry_model["official"] = _official_vs_ours(
+                    name, label, public, mpaid_rows,
+                    _purchase_economics(name, vrealm), entry_model.get("rate_per_mtok"))
                 models.append(entry_model)
         if name == "workbuddy":
             # 同一区里的多个模型共用同一份余额池：各自的「预计 token」是

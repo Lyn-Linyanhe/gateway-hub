@@ -73,7 +73,7 @@ class GatewayTests(unittest.TestCase):
         self.ns = isolated(ROOT / "router.py", {
             "_rewrite_sse_model", "_rewrite_sse_chunks", "forward", "_action_status", "Handler",
             "_num", "_known_num", "_checkin_tally", "_wb_route_realm", "_wb_usable_realms",
-            "estimate_snapshot", "_estimate_model_entry", "_credit_rate", "_wallet_rate", "_split_free_rows",
+            "estimate_snapshot", "_estimate_model_entry", "_official_vs_ours", "_credit_rate", "_wallet_rate", "_split_free_rows",
             "_purchase_economics",
             "_read_wallet_history", "_estimate_public_model", "_qwen_sample",
             "_row_multiplier", "normalize_wb", "normalize_qoder", "_wb_account_realms",
@@ -588,6 +588,42 @@ class GatewayTests(unittest.TestCase):
         self.assertIsNone(intl['est_tokens'])
         self.assertEqual(intl['free_tokens'],9000)
         self.assertIn('限免',intl['note'])
+
+    def test_official_ratio_uses_real_token_structure(self):
+        """官方倍率必须用真实 token 结构重算，不能拿我们的单价除官方某档价。"""
+        scope=isolated(ROOT/'router.py',{'_official_vs_ours'},
+            {'CONFIG':{'official_pricing':{'models':{
+                'm1':{'currency':'CNY','unit':1000000,'cache_hit':0.04,
+                      'cache_miss':2.0,'output':8.0,'band':'peak'}}}},
+             '_num':self.ns['_num']})
+        purchase={'effective_rmb_per_credit':0.0015}
+        rows=[
+            # 100 万 prompt，90 万命中 / 10 万未命中；输出 1 万。
+            {'prompt_tokens':1_000_000,'cached_tokens':900_000,
+             'completion_tokens':10_000},
+        ]
+        # 我们的单价按「全 token 一个价」：2 积分/Mtok。
+        result=scope['_official_vs_ours']('workbuddy','m1','m1',rows,purchase,2.0)
+        # 官方：0.9*0.04 + 0.1*2.0 + 0.01*8.0 = 0.036 + 0.2 + 0.08 = 0.316
+        self.assertAlmostEqual(result['official_cny'],0.316,places=6)
+        # 我们：1.01Mtok * 2 * 0.0015 = 0.00303
+        self.assertAlmostEqual(result['our_cny'],0.00303,places=6)
+        self.assertAlmostEqual(result['ratio'],0.0096,places=4)
+        self.assertEqual(result['hit_tokens'],900_000)
+        self.assertEqual(result['miss_tokens'],100_000)
+        self.assertEqual(result['output_tokens'],10_000)
+        self.assertEqual(result['hit_rate'],90.0)
+        # 缓存大于 prompt 时按 prompt 截断，不虚增命中量。
+        result=scope['_official_vs_ours'](
+            'workbuddy','m1','m1',
+            [{'prompt_tokens':100,'cached_tokens':999,'completion_tokens':0}],
+            purchase,2.0)
+        self.assertEqual(result['hit_tokens'],100)
+        self.assertEqual(result['miss_tokens'],0)
+        # 没有官方价 / 没有样本 / 没有采购价 都不出数。
+        self.assertIsNone(scope['_official_vs_ours']('workbuddy','unknown','unknown',rows,purchase,2.0))
+        self.assertIsNone(scope['_official_vs_ours']('workbuddy','m1','m1',[],purchase,2.0))
+        self.assertIsNone(scope['_official_vs_ours']('workbuddy','m1','m1',rows,None,2.0))
 
     def test_shared_balance_pool_is_annotated(self):
         """同一区多个模型共用余额时，预计 token 要标明是独占上限。"""
@@ -1109,6 +1145,8 @@ class GatewayTests(unittest.TestCase):
     def test_trae_estimate_keeps_model_rates_unknown(self):
         """Trae 官方消费倍率只用于展示；没有逐请求实扣就保持待测。"""
         scope = isolated(ROOT / 'router.py', {'estimate_snapshot', '_estimate_model_entry',
+                                              '_official_vs_ours', '_split_free_rows',
+                                              '_purchase_economics',
                                               '_trae_consumption_rate',
                                               '_trae_spend_rate',
                                               '_wallet_rate', '_credit_rate',

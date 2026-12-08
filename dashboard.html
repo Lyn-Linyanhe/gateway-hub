@@ -185,6 +185,7 @@ table.acct td.col-credit .num,table.acct td.col-bar{font-variant-numeric:tabular
   font-size:10.5px;color:var(--dim);margin-top:3px}
 .est-tile-meta.est-dim{color:var(--dim2);display:block}
 .est-rate{white-space:nowrap;font-variant-numeric:tabular-nums}
+.est-vs{color:var(--green);font-weight:600}
 .est-empty{font-size:11.5px;color:var(--dim2);padding:5px 0}
 .est-folded{margin-top:8px}
 .est-folded>summary{font-size:11px;color:var(--dim);cursor:pointer;
@@ -4034,6 +4035,7 @@ function renderEstimate(){
         </div>
         ${rmb100!=null?`<div class="est-tile-meta"><span class="est-rate">¥${Number(rmb100).toFixed(2)} <span class="est-unit">/亿 token</span></span>${m.tokens_per_cny?`<span class="est-unit">¥1 ≈ ${fmtTok(m.tokens_per_cny)} tok</span>`:''}</div>`:''}
         ${rmb100c!=null&&Number(rmb100c)!==Number(rmb100)?`<div class="est-tile-meta"><span class="est-rate">含签到${checkinDays}天 ¥${Number(rmb100c).toFixed(2)} <span class="est-unit">/亿 token</span></span></div>`:''}
+        ${m.official&&m.official.ratio!=null?`<div class="est-tile-meta"><span class="est-rate est-vs" title="同一批请求的真实 token 结构与缓存命中率，按官方三档价（命中/未命中/输出）重算后与我们的买号摊分成本相比">官方 API ×${Number(m.official.ratio).toFixed(3)}<span class="est-unit">${m.official.band==='peak'?' · 高峰价':(m.official.band==='offpeak'?' · 空闲价':'')}${m.official.hit_rate!=null?' · 命中 '+Number(m.official.hit_rate).toFixed(1)+'%':''}</span></span></div>`:''}
         ${detail?`<div class="est-tile-meta est-dim">${esc(detail)}</div>`:''}
         ${m.balance_scope?`<div class="est-tile-meta est-dim">${esc(m.balance_scope)}${usable!=null?` · 可用 ${fmt(usable)}`:''}</div>`:''}
       </div>`;
