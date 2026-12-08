@@ -5437,20 +5437,24 @@ def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
     total_hit = total_miss = total_out = 0
     cache_source = "upstream"
     infer_pairs = 0
+    cache_unknown = False
     for row in mpaid:
         prompt = _num(row.get("prompt_tokens") or 0)
         cached = _num(row.get("cached_tokens") or 0)
         completion = _num(row.get("completion_tokens") or 0)
+        if row.get("cached_tokens") is None:
+            # 上游没给这个字段（不是给了 0）：未知，不能当成「零命中」。
+            cache_unknown = True
         if cached > prompt:
             cached = prompt
         total_hit += cached
         total_miss += max(0.0, prompt - cached)
         total_out += completion
-    # 上游报了「零命中」不等于真的没有缓存：Trae 的 SOLO 通道就不透传缓存字段，
-    # 1000 条样本全 0 会让官方成本按全价算，倍率被压低两个数量级。这种情况
-    # 用本地会话连续性推算前缀复用（见 _infer_cache_tokens），并把来源标出来，
-    # 不把它冒充成上游实测值。
     if total_hit <= 0 and total_miss > 0:
+        # 上游报了「零命中」不等于真的没有缓存：Trae 的 SOLO 通道就不透传缓存
+        # 字段，1000 条样本全 0 会让官方成本按全价算，倍率被压低两个数量级。
+        # 这种情况用本地会话连续性推算前缀复用（见 _infer_cache_tokens），并把
+        # 来源标出来，不把它冒充成上游实测值。
         infer = globals().get("_infer_cache_tokens")
         if callable(infer):
             try:
@@ -5461,6 +5465,12 @@ def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
             if infer_pairs >= 3 and inferred_hit > 0:
                 total_hit, total_miss = inferred_hit, inferred_miss
                 cache_source = "inferred_session"
+                cache_unknown = False
+    if cache_unknown and cache_source == "upstream":
+        # 既没有上游缓存值、也没有会话字段可推（小浣熊的账单行就是这样）：
+        # 明确标记「缓存未知」。官方成本按未命中价计，属于**高估**，所以
+        # 倍率是偏保守的下界，页面要如实说明。
+        cache_source = "unknown"
     if total_hit + total_miss + total_out <= 0:
         return None
     official_cny = (total_hit / unit * hit_price

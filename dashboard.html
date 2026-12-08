@@ -4062,7 +4062,15 @@ function renderEstimate(){
         </div>
         ${rmb100!=null?`<div class="est-tile-meta"><span class="est-rate">¥${Number(rmb100).toFixed(2)} <span class="est-unit">/亿 token</span></span>${m.tokens_per_cny?`<span class="est-unit">¥1 ≈ ${fmtTok(m.tokens_per_cny)} tok</span>`:''}</div>`:''}
         ${rmb100c!=null&&Number(rmb100c)!==Number(rmb100)?`<div class="est-tile-meta"><span class="est-rate">含签到${checkinDays}天 ¥${Number(rmb100c).toFixed(2)} <span class="est-unit">/亿 token</span></span></div>`:''}
-        ${m.official&&m.official.ratio!=null?`<div class="est-tile-meta"><span class="est-rate est-vs" title="${m.official.cache_source==='inferred_session'?'上游未上报缓存字段，命中率由本地会话连续性推算（识别到 '+Number(m.official.inferred_pairs||0)+' 对续聊）；按官方三档价重算后与我们的买号摊分成本相比':'同一批请求的真实 token 结构与缓存命中率，按官方三档价（命中/未命中/输出）重算后与我们的买号摊分成本相比'}">官方 API ×${Number(m.official.ratio).toFixed(3)}<span class="est-unit">${m.official.band==='peak'?' · 高峰价':(m.official.band==='offpeak'?' · 空闲价':'')}${m.official.hit_rate!=null?' · 命中 '+Number(m.official.hit_rate).toFixed(1)+'%':''}${m.official.cache_source==='inferred_session'?'（推算）':''}</span></span></div>`:''}
+        ${m.official&&m.official.ratio!=null?(()=>{const o=m.official;
+          const tip=o.cache_source==='inferred_session'
+            ? '上游未上报缓存字段，命中率由本地会话连续性推算（识别到 '+Number(o.inferred_pairs||0)+' 对续聊）；按官方三档价重算后与我们的买号摊分成本相比'
+            : (o.cache_source==='unknown'
+              ? '上游没给缓存字段，也没有可推算的会话信息：官方成本按全部未命中计价，属于高估，因此这个倍率是偏保守的下界'
+              : '同一批请求的真实 token 结构与缓存命中率，按官方三档价（命中/未命中/输出）重算后与我们的买号摊分成本相比');
+          const tail=o.cache_source==='inferred_session'?'（推算）':(o.cache_source==='unknown'?'（下界）':'');
+          return `<div class="est-tile-meta"><span class="est-rate est-vs" title="${tip}">官方 API ×${Number(o.ratio).toFixed(3)}<span class="est-unit">${o.band==='peak'?' · 高峰价':(o.band==='offpeak'?' · 空闲价':'')}${o.cache_source==='unknown'?' · 缓存未知':(o.hit_rate!=null?' · 命中 '+Number(o.hit_rate).toFixed(1)+'%':'')}${tail}</span></span></div>`;
+        })():''}
         ${detail?`<div class="est-tile-meta est-dim">${esc(detail)}</div>`:''}
         ${m.balance_scope?`<div class="est-tile-meta est-dim">${esc(m.balance_scope)}${usable!=null?` · 可用 ${fmt(usable)}`:''}</div>`:''}
       </div>`;

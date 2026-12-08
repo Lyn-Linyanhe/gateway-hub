@@ -654,6 +654,29 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(result['cache_source'],'upstream')
         self.assertEqual(result['hit_tokens'],0)
 
+    def test_official_ratio_marks_cache_unknown(self):
+        """上游没给 cached_tokens 且无会话字段时标 unknown，倍率是保守下界。"""
+        scope=isolated(ROOT/'router.py',{'_official_vs_ours','_infer_cache_tokens'},
+            {'CONFIG':{'official_pricing':{'models':{
+                'm1':{'currency':'CNY','unit':1000000,'cache_hit':0.5,
+                      'cache_miss':10.0,'output':30.0}}}},
+             '_num':self.ns['_num']})
+        purchase={'effective_rmb_per_credit':0.001}
+        # 小浣熊账单行的形状：有 prompt，没有 cached_tokens，也没有会话字段。
+        rows=[{'prompt_tokens':10000,'completion_tokens':100,
+               'cached_tokens':None,'credit':1.0}
+              for _ in range(4)]
+        result=scope['_official_vs_ours']('raccoon','m1','m1',rows,purchase,30.0)
+        self.assertEqual(result['cache_source'],'unknown')
+        self.assertEqual(result['hit_tokens'],0)
+        self.assertEqual(result['miss_tokens'],40000)
+        # 官方全按未命中算：40000/1e6*10 + 400/1e6*30 = 0.4 + 0.012
+        self.assertAlmostEqual(result['official_cny'],0.412,places=6)
+        # 上游真给了 0（不是 None）且无会话字段：仍然是 upstream，不是 unknown。
+        rows0=[dict(r,cached_tokens=0) for r in rows]
+        result0=scope['_official_vs_ours']('raccoon','m1','m1',rows0,purchase,30.0)
+        self.assertEqual(result0['cache_source'],'upstream')
+
     def test_official_ratio_uses_real_token_structure(self):
         """官方倍率必须用真实 token 结构重算，不能拿我们的单价除官方某档价。"""
         scope=isolated(ROOT/'router.py',{'_official_vs_ours'},

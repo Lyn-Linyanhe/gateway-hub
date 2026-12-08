@@ -118,6 +118,14 @@
         "cache_hit": 0.3,
         "cache_miss": 5.0,
         "output": 20.0
+      },
+      "sn-qwen4-max": {
+        "currency": "CNY",
+        "unit": 1000000,
+        "cache_hit": 0.5,
+        "cache_miss": 10.0,
+        "output": 30.0,
+        "note": "阿里云百炼 qwen4-max；缓存命中为输入价 5%（官方页 2026-11 存档）"
       }
     }
   }
