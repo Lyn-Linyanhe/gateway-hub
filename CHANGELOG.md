@@ -4,6 +4,7 @@
 
 ### 新功能
 
+- 控制台新增「额度与倍率」独立页：把额度预估从总览卡片提升为单独视图，附带完整计算口径说明（单价来源、预计 token 口径、人民币折算、官方倍率算法）和「刷新数据」按钮。总览保留同一份预估的精简摘要，并加「查看完整口径与说明」跳转。渲染函数同时喂两个容器，非当前页也保持同步。
 - 额度预估增加人民币性价比口径：config 新增 `account_purchase`（按平台配置买号价 `price_cny` 与初始积分 `initial_credits`），模型行输出 `rmb_per_100m`（跑 1 亿 token 需要多少元）和 `tokens_per_cny`，并保留 `rmb_per_mtok` 兼容字段；支持 `daily_checkin_credits`（可写数字或按 `cn`/`intl` 分区的映射）与 `checkin_days`（默认 20 天），再输出 `rmb_per_100m_checkin`、`tokens_per_cny_checkin` 和摊薄后的 `effective_rmb_per_credit`。`realms` 可限定采购方案适用的区（WorkBuddy 只买国内号时配 `["cn"]`，国际版账号不送积分，`-sg`/国际模型因此不出人民币价）。看板每个模型块同时显示裸买号价与「含签到 N 天」两行，平台头显示买号折算；另提供按 ¥/亿 token 升序的 `rmb_comparison`。只用于同一模型在不同平台或不同买号方案之间的比较；未配置采购信息时不出人民币字段，不拿官方充值价猜。
 - 额度预估新增「官方 API 倍率」：config 新增 `official_pricing.models`（官方三档价 `cache_hit` / `cache_miss` / `output`，元/百万 token，可标 `band=peak/offpeak`），模型行输出 `official`（`ratio` = 我们 ÷ 官方、`official_cny`、`our_cny`、`hit_rate`、各档 token 数）。倍率**用同一批实测请求的真实 prompt / cached / completion 分别乘官方三档价累加**，再和买号摊分成本相除，因此缓存命中率天然一致，不需要假设，也不能用「我们的分/Mtok」直接除官方某一档价。看板模型块显示「官方 API ×0.033 · 高峰价 · 命中 91.6%」。缺官方价、缺收费样本或缺采购价时不出数。
 

@@ -4718,7 +4718,7 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  assert.deepEqual(Array.from(run("sortRows([{n:10},{n:null},{n:2}], x=>x.n, 'asc').map(x=>x.n)")),[2,10,null]);
  // Task 2: 5+1 sidebar convergence, VIEW_ALIASES (#add -> accounts+drawer), parent nav highlight for auto/logs/keys, cmd palette & engine popover.
  const navViews=[...html.matchAll(/<button[^>]*class="nav[^"]*"[^>]*data-view="([^"]+)"/g)].map(m=>m[1]);
- assert.deepEqual(navViews,['overview','accounts','models','media','usage','settings'],'sidebar must converge to 5+1 workspace items');
+ assert.deepEqual(navViews,['overview','accounts','models','media','capacity','usage','settings'],'sidebar must converge to 5+1 workspace items');
  assert.ok(html.includes('id="btn-engine-menu"')&&html.includes('id="engine-popover"'),'engine external links must collapse into #engine-popover');
  const pairedViews=['overview','accounts','auto','models','media','usage','logs','settings','keys'].map(v=>el('view-'+v));
  const pairedNavs=navViews.map(v=>{const e=element();e.dataset.view=v;return e;});

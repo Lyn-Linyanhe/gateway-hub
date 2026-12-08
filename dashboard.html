@@ -398,6 +398,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
   <button class="nav" data-view="models"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/></svg>模型</button>
   <button class="nav" data-view="media"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/></svg>创作工坊</button>
   <div class="navlabel">监控与安全</div>
+  <button class="nav" data-view="capacity"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v20M17 6H9.5a3.5 3.5 0 000 7h5a3.5 3.5 0 010 7H6"/></svg>额度与倍率</button>
   <button class="nav" data-view="usage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 20h18M6 16v-5M11 16V8M16 16v-8M21 16v-3"/></svg>用量与日志</button>
   <button class="nav" data-view="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.2a1.7 1.7 0 00-1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.2a1.7 1.7 0 001.5-1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3h.1a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.2a1.7 1.7 0 001 1.5h.1a1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9v.1a1.7 1.7 0 001.5 1h.2a2 2 0 110 4h-.2a1.7 1.7 0 00-1.5 1z"/></svg>访问与设置</button>
   </nav>
@@ -449,18 +450,12 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       </div>
       <div class="grid3" id="realm-cards"></div>
     </section>
-    <details class="card" id="overview-estimate-card" open aria-labelledby="overview-estimate-title">
-      <summary id="overview-estimate-title" class="section-title" style="cursor:pointer;list-style:none;display:flex;align-items:center;justify-content:space-between;margin-bottom:0">
-        <span>额度可用量预估</span>
-        <span class="sub">全平台横向对照 · 点击收起 / 展开</span>
-      </summary>
-      <details class="section-help">
-        <summary>查看计算口径</summary>
-        <p>WorkBuddy、小浣熊按同模型实扣积分除以 token 数估算，小浣熊只使用唯一关联的账单；Trae 只用累计实扣增量除以同期 token 数，官方倍率不参与模型单价推算。平台积分单位各异，不能直接比大小。人民币列表示「跑 1 亿 token 需要多少元」，按 config 的 account_purchase（买号价 ÷ 初始积分）折算，只用于同一模型的不同平台/买号方案比较；「含签到」按每日签到积分 × 20 天摊薄，账号实际寿命与积分过期仍会影响真实成本。</p>
-      </details>
+    <section class="card" id="overview-estimate-card" aria-labelledby="overview-estimate-title">
+      <h2 id="overview-estimate-title" tabindex="-1">额度与倍率 <span class="sub">全平台横向对照</span></h2>
       <div id="overview-estimate" class="est-list"><div class="empty">加载中…</div></div>
       <div class="sub" id="overview-estimate-note" style="margin-top:8px"></div>
-    </details>
+      <div class="sub" style="margin-top:10px"><button class="btn sec mini" type="button" data-goto-view="capacity">查看完整口径与说明</button></div>
+    </section>
     <section class="card" id="overview-expiring" aria-labelledby="overview-expiring-title">
       <h2 id="overview-expiring-title" tabindex="-1">积分到期 <span class="sub">仅展示 20 天内到期（以「还剩多久」为主，具体到期时间附在下方）</span></h2>
       <ul class="expiry-notes" id="expiry-notes"></ul>
@@ -815,6 +810,31 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
       </details>
     </div>
     </div>
+  </div>
+
+  <div id="view-capacity" class="view">
+    <div class="page-header">
+      <div class="head-meta">
+        <h1 class="pagetitle" tabindex="-1">额度与倍率</h1>
+        <div class="pagesub">按实测实扣估算各模型还能跑多少 token，并与官方 API 三档价对比成本倍率。</div>
+      </div>
+      <div class="actions">
+        <button class="btn sec mini" id="btn-capacity-refresh" type="button">刷新数据</button>
+      </div>
+    </div>
+
+    <section class="card" aria-labelledby="capacity-title">
+      <h2 id="capacity-title" tabindex="-1">额度可用量预估 <span class="sub">全平台横向对照</span></h2>
+      <details class="section-help" open>
+        <summary>查看计算口径</summary>
+        <p><b>单价</b>：WorkBuddy 按同模型逐请求实扣积分 ÷ token；小浣熊只使用唯一关联的账单；Trae 只用累计实扣计数器增量 ÷ 同期 token。官方 credits / consumption_rate 倍率只做模型页展示，<b>不参与</b>单价推算。限免请求（credit=0）不进分母，只做标注。各平台积分单位不同，不能直接比大小。</p>
+        <p><b>预计 token</b>：模型可用余额 ÷ 单价。双区同名模型按区拆开各算一份；同区多模型共用同一份余额时，各行的数字是「独占该余额」的上限，不能相加。</p>
+        <p><b>人民币</b>：按 config 的 <code>account_purchase</code>（买号价 ÷ 初始积分）折算，「含签到」再按每日签到积分 × checkin_days 摊薄。只用于同一模型在不同平台 / 买号方案之间的比较。</p>
+        <p><b>官方倍率</b>：把同一批实测请求的真实 prompt / cached / completion 分别乘官方三档价（缓存命中 / 未命中 / 输出）累加，得到官方要花的钱，再除以我们的买号摊分成本。命中率天然一致，不需要假设。官方价配在 config 的 <code>official_pricing</code>。</p>
+      </details>
+      <div id="capacity-estimate" class="est-list"><div class="empty">加载中…</div></div>
+      <div class="sub" id="capacity-estimate-note" style="margin-top:8px"></div>
+    </section>
   </div>
 
   <div id="view-usage" class="view">
@@ -1784,8 +1804,8 @@ document.getElementById('gate-form').onsubmit=event=>{event.preventDefault();try
 document.getElementById('gate').addEventListener('cancel',event=>event.preventDefault());
 
 /* ── 视图切换（5+1 工作台分组 + 遗留 Hash 别名兼容 + 引擎弹出层 + Ctrl+K 命令面板） ── */
-const LOADERS={overview:loadOverview, accounts:loadStatus, add:null, models:loadModels, media:loadMedia, usage:loadUsage, keys:loadKeys, auto:autoView, settings:loadSettings, logs:loadLogs};
-const NAV_PARENT={overview:'overview', accounts:'accounts', add:'accounts', auto:'accounts', models:'models', media:'media', usage:'usage', logs:'usage', settings:'settings', keys:'settings'};
+const LOADERS={overview:loadOverview, accounts:loadStatus, add:null, models:loadModels, media:loadMedia, capacity:loadCapacity, usage:loadUsage, keys:loadKeys, auto:autoView, settings:loadSettings, logs:loadLogs};
+const NAV_PARENT={overview:'overview', accounts:'accounts', add:'accounts', auto:'accounts', models:'models', media:'media', capacity:'capacity', usage:'usage', logs:'usage', settings:'settings', keys:'settings'};
 const VIEW_ALIASES={add:{view:'accounts', drawer:'add'}};
 const VIEW_LOADED=new Map(), VIEW_PENDING=new Map(), VIEW_STATE=new Map();
 let navigationVersion=0;
@@ -2098,6 +2118,7 @@ document.querySelectorAll('[data-open-add]').forEach(b=>b.onclick=()=>{
   const pf=b.dataset.openAdd||document.getElementById('acc-platform-filter')?.value||'';
   openAddAccountDrawer(pf);
 });
+document.querySelectorAll('[data-goto-view]').forEach(b=>b.onclick=()=>switchView(b.dataset.gotoView));
 const engBtn=document.getElementById('btn-engine-menu');
 if(engBtn) engBtn.onclick=e=>{ e?.stopPropagation?.(); setEnginePopover(); };
 const cmdBtn=document.getElementById('btn-cmd-open');
@@ -3971,9 +3992,11 @@ async function loadEstimate(force){
   const request=++EST_REQUEST;
   if(force) EST_CACHE={ts:0,data:null};
   if(!force && EST_CACHE.data && Date.now()-EST_CACHE.ts < 120000){ renderEstimate(); return true; }
-  const tb=document.getElementById('overview-estimate');
-  const noteEl=document.getElementById('overview-estimate-note');
-  if(!EST_CACHE.data&&tb) tb.innerHTML='<div class="empty">额度预估计算中…</div>';
+  const tb=document.getElementById('overview-estimate')||document.getElementById('capacity-estimate');
+  const noteEl=document.getElementById('overview-estimate-note')||document.getElementById('capacity-estimate-note');
+  const loading=()=>{ for(const id of ['overview-estimate','capacity-estimate']){
+    const el=document.getElementById(id); if(el) el.innerHTML='<div class="empty">额度预估计算中…</div>'; } };
+  if(!EST_CACHE.data&&tb) loading();
   try{
     const d=await api('/api/estimate'+(force?'?force=1':''));
     if(request!==EST_REQUEST) return true;
@@ -3982,18 +4005,22 @@ async function loadEstimate(force){
     return true;
   }catch(e){
     if(request===EST_REQUEST){
-      if(tb&&!EST_CACHE.data) tb.innerHTML=`<div class="empty">额度预估暂不可用：${esc(e.message)}（其他数据仍可使用）</div>`;
+      if(tb&&!EST_CACHE.data) for(const id of ['overview-estimate','capacity-estimate']){
+        const el=document.getElementById(id);
+        if(el) el.innerHTML=`<div class="empty">额度预估暂不可用：${esc(e.message)}（其他数据仍可使用）</div>`; }
       if(noteEl) noteEl.textContent=EST_CACHE.data?'保留上次成功的额度预估；本次刷新失败：'+e.message:'';
     }
     return false;
   }
 }
 function renderEstimate(){
-  const tb=document.getElementById('overview-estimate');
-  if(!tb) return;
+  // 总览摘要卡与「额度与倍率」页共用同一份渲染；两边都可能存在。
+  const targets=['overview-estimate','capacity-estimate']
+    .map(id=>document.getElementById(id)).filter(Boolean);
+  if(!targets.length) return;
   const d=EST_CACHE.data;
   if(!d||!Array.isArray(d.platforms)){
-    tb.innerHTML='<div class="empty">预估加载中…</div>';
+    targets.forEach(el=>{ el.innerHTML='<div class="empty">预估加载中…</div>'; });
     return;
   }
   // 平台横向并排：每个平台一列（列内模型纵向堆叠），跨平台一眼对比。
@@ -4059,17 +4086,31 @@ function renderEstimate(){
     </div>`);
   }
   html=blocks.join('');
-  tb.innerHTML=html||'<div class="empty">暂无数据</div>';
+  // 同一份预估要同时喂总览摘要卡和「额度与倍率」页；两边都在 DOM 里，
+  // 只是非当前页时不可见，所以直接都写一遍。
+  for(const id of ['overview-estimate','capacity-estimate']){
+    const el=document.getElementById(id);
+    if(el) el.innerHTML=html||'<div class="empty">暂无数据</div>';
+  }
   const noteEl=document.getElementById('overview-estimate-note');
-  if(noteEl){
+  const capNoteEl=document.getElementById('capacity-estimate-note');
+  if(noteEl||capNoteEl){
     const stamp=d.generated_at
       ? '预估生成于 '+new Date(d.generated_at*1000).toLocaleTimeString()+'（缓存 2 分钟；点「刷新数据」立即重算）。'
       : '';
-    noteEl.textContent=stamp+(d.unit_note
+    const text=stamp+(d.unit_note
       ? d.unit_note+'。样本口径：'+(d.sample_basis||'')
       : (d.sample_basis||''));
+    if(noteEl) noteEl.textContent=text;
+    if(capNoteEl) capNoteEl.textContent=text;
   }
 }
+document.getElementById('btn-capacity-refresh')?.addEventListener('click',function(){
+  return withBtn(this, async()=>{
+    const ok=await refreshView('capacity',true);
+    if(ok!==false) toast('额度预估已刷新');
+  });
+});
 document.getElementById('btn-usage-refresh').onclick=function(){
   return withBtn(this, async()=>{ const ok=await refreshView('usage',true); if(ok!==false) toast('用量数据已刷新'); });
 };
@@ -5334,6 +5375,12 @@ async function loadOverview(force=false){
   ]);
   return results.every(result=>result!==false);
 }
+/* 额度与倍率独立页：只跑预估，不拉状态/最近请求。 */
+async function loadCapacity(force=false){
+  const ok=await loadEstimate(force);
+  if(EST_CACHE.data) renderEstimate();
+  return ok;
+}
 function renderRecent(d){
     const all=d.rows||[];
     const rows=all.slice(0,10);
@@ -5594,6 +5641,7 @@ setInterval(()=>{
   if(active==='view-keys'){ refreshView('keys'); return; }
   if(active==='view-logs'){ refreshView('logs'); return; }
   if(active==='view-media'){ refreshView('media'); return; } // 不兜底刷总览
+  if(active==='view-capacity'){ refreshView('capacity'); return; }
   if(active==='view-models') return; // 目录有 15s 缓存语义，静置即可
   if(active==='view-add'||active==='view-settings') return;
   refreshView(active==='view-accounts'?'accounts':'overview');
