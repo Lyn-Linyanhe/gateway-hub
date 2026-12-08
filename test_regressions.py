@@ -589,6 +589,71 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(intl['free_tokens'],9000)
         self.assertIn('限免',intl['note'])
 
+    def test_infer_cache_tokens_from_session_continuity(self):
+        """上游不报缓存时，用 n_msgs 递增 + 时间窗判定续聊，推算可复用前缀。"""
+        scope=isolated(ROOT/'router.py',{'_infer_cache_tokens'},
+                       {'_num':self.ns['_num']})
+        infer=scope['_infer_cache_tokens']
+        # 同一会话连续三轮：n_msgs 与 prompt 都递增，间隔 60 秒。
+        rows=[
+            {'system_sha':'s1','n_msgs':10,'prompt_tokens':1000,'at':1000.0},
+            {'system_sha':'s1','n_msgs':12,'prompt_tokens':1500,'at':1060.0},
+            {'system_sha':'s1','n_msgs':14,'prompt_tokens':2000,'at':1120.0},
+        ]
+        hit,miss,pairs=infer(rows)
+        # 第一轮全未命中；第二轮复用 1000；第三轮复用 1500。
+        self.assertEqual(pairs,2)
+        self.assertEqual(hit,2500)
+        self.assertEqual(miss,1000+500+500)
+        # 超出时间窗不算续聊。
+        rows[2]['at']=1120.0+4000
+        hit2,miss2,pairs2=infer(rows)
+        self.assertEqual(pairs2,1)
+        self.assertEqual(miss2,1000+500+2000)
+        # n_msgs 不递增（并发/乱序）也不算。
+        rows=[
+            {'system_sha':'s1','n_msgs':10,'prompt_tokens':1000,'at':1000.0},
+            {'system_sha':'s1','n_msgs':10,'prompt_tokens':1500,'at':1060.0},
+        ]
+        _,_,pairs3=infer(rows)
+        self.assertEqual(pairs3,0)
+        # 不同 system 提示不互相复用。
+        rows=[
+            {'system_sha':'a','n_msgs':10,'prompt_tokens':1000,'at':1000.0},
+            {'system_sha':'b','n_msgs':12,'prompt_tokens':1500,'at':1060.0},
+        ]
+        _,_,pairs4=infer(rows)
+        self.assertEqual(pairs4,0)
+
+    def test_official_ratio_falls_back_to_inferred_cache(self):
+        """上游全报 0 命中且样本足够时，改用本地推算并标记来源。"""
+        scope=isolated(ROOT/'router.py',{'_official_vs_ours','_infer_cache_tokens'},
+            {'CONFIG':{'official_pricing':{'models':{
+                'm1':{'currency':'CNY','unit':1000000,'cache_hit':0.04,
+                      'cache_miss':2.0,'output':8.0}}}},
+             '_num':self.ns['_num']})
+        purchase={'effective_rmb_per_credit':0.001}
+        rows=[{'system_sha':'s1','n_msgs':10+i*2,'prompt_tokens':1000+i*500,
+               'at':1000.0+i*60,'cached_tokens':0,'completion_tokens':10}
+              for i in range(5)]
+        result=scope['_official_vs_ours']('trae','m1','m1',rows,purchase,2.0)
+        self.assertEqual(result['cache_source'],'inferred_session')
+        self.assertGreater(result['inferred_pairs'],0)
+        self.assertGreater(result['hit_tokens'],0)
+        # 上游真报了缓存时不能覆盖。
+        rows[1]['cached_tokens']=800
+        result=scope['_official_vs_ours']('trae','m1','m1',rows,purchase,2.0)
+        self.assertEqual(result['cache_source'],'upstream')
+        self.assertEqual(result['hit_tokens'],800)
+        # 续聊对太少（<3）时保持上游值，不硬推。
+        few=[{'system_sha':'s1','n_msgs':10,'prompt_tokens':1000,'at':1000.0,
+              'cached_tokens':0,'completion_tokens':5},
+             {'system_sha':'s1','n_msgs':12,'prompt_tokens':1500,'at':1060.0,
+              'cached_tokens':0,'completion_tokens':5}]
+        result=scope['_official_vs_ours']('trae','m1','m1',few,purchase,2.0)
+        self.assertEqual(result['cache_source'],'upstream')
+        self.assertEqual(result['hit_tokens'],0)
+
     def test_official_ratio_uses_real_token_structure(self):
         """官方倍率必须用真实 token 结构重算，不能拿我们的单价除官方某档价。"""
         scope=isolated(ROOT/'router.py',{'_official_vs_ours'},

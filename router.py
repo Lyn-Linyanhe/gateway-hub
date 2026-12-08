@@ -5346,6 +5346,42 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
     }
 
 
+def _infer_cache_tokens(rows, window=1800.0):
+    """上游没报缓存时，用会话连续性在本地推算可复用前缀。
+
+    为什么需要：Trae 的 SOLO 通道只回 token 与 credits，`cached_tokens` 恒为
+    0（`cached_reported=True` 也只是说明上游给了这个 0）。但缓存是否发生本地
+    是可判的——同一 system 提示下，`n_msgs` 严格递增、`prompt_tokens` 也递增、
+    且两次请求相隔不超过 `window` 秒，就是同一会话在续聊，上一轮的 prompt
+    几乎必然是这一轮的前缀。
+
+    只用于「按官方三档价重算成本」这一件事，不覆盖上游上报的事实值。返回
+    `(hit_tokens, miss_tokens, pairs)`：`pairs` 是识别到的续聊对数，调用方
+    据此判断推算是否可信（样本太少时不要当真）。
+    """
+    ordered = sorted(rows, key=lambda r: _num(r.get("at") or 0))
+    seen = {}
+    hit = miss = 0
+    pairs = 0
+    for row in ordered:
+        count = _num(row.get("n_msgs") or 0)
+        prompt = _num(row.get("prompt_tokens") or 0)
+        at = _num(row.get("at") or 0)
+        if count <= 0 or prompt <= 0:
+            continue
+        key = str(row.get("system_sha") or "")
+        prev = seen.get(key)
+        if (prev and prev[0] < count and prev[1] < prompt
+                and 0 < at - prev[2] <= window):
+            hit += prev[1]
+            miss += max(0.0, prompt - prev[1])
+            pairs += 1
+        else:
+            miss += prompt
+        seen[key] = (count, prompt, at)
+    return hit, miss, pairs
+
+
 def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
     """按同一批请求的真实 token 结构，算「我们 ÷ 官方 API」的倍率。
 
@@ -5372,8 +5408,16 @@ def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
         if base.endswith(suffix):
             base = base[: -len(suffix)]
     spec = None
+    # 各平台对同一模型的写法不一致（Trae 用 `DeepSeek-V4.1-Flash`，WorkBuddy
+    # 用 `deepseek-v4.1-flash`）。官方价按模型本身定价，与调用方无关，所以
+    # 查表时统一小写，避免同一个模型只因大小写漏配倍率。
+    lowered = {str(k).lower(): v for k, v in models.items()
+               if isinstance(v, dict)}
     for key in (base, str(model_label or "")):
-        candidate = models.get(key)
+        text = str(key or "").strip().lower()
+        if not text:
+            continue
+        candidate = lowered.get(text)
         if isinstance(candidate, dict):
             spec = candidate
             break
@@ -5391,6 +5435,8 @@ def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
     if not mpaid or rate is None or not purchase:
         return None
     total_hit = total_miss = total_out = 0
+    cache_source = "upstream"
+    infer_pairs = 0
     for row in mpaid:
         prompt = _num(row.get("prompt_tokens") or 0)
         cached = _num(row.get("cached_tokens") or 0)
@@ -5400,6 +5446,21 @@ def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
         total_hit += cached
         total_miss += max(0.0, prompt - cached)
         total_out += completion
+    # 上游报了「零命中」不等于真的没有缓存：Trae 的 SOLO 通道就不透传缓存字段，
+    # 1000 条样本全 0 会让官方成本按全价算，倍率被压低两个数量级。这种情况
+    # 用本地会话连续性推算前缀复用（见 _infer_cache_tokens），并把来源标出来，
+    # 不把它冒充成上游实测值。
+    if total_hit <= 0 and total_miss > 0:
+        infer = globals().get("_infer_cache_tokens")
+        if callable(infer):
+            try:
+                inferred_hit, inferred_miss, infer_pairs = infer(mpaid)
+            except Exception:
+                inferred_hit = inferred_miss = 0
+                infer_pairs = 0
+            if infer_pairs >= 3 and inferred_hit > 0:
+                total_hit, total_miss = inferred_hit, inferred_miss
+                cache_source = "inferred_session"
     if total_hit + total_miss + total_out <= 0:
         return None
     official_cny = (total_hit / unit * hit_price
@@ -5420,6 +5481,10 @@ def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
                      if (total_hit + total_miss) else None),
         "band": spec.get("band"),
         "unit": unit,
+        # upstream = 上游实测上报；inferred_session = 上游没报缓存、按本地会话
+        # 连续性推算（只影响官方成本重算，不改我们的单价）。
+        "cache_source": cache_source,
+        "inferred_pairs": infer_pairs,
         "prices": {"cache_hit": hit_price, "cache_miss": miss_price,
                    "output": out_price},
         "currency": spec.get("currency") or "CNY",
@@ -5694,9 +5759,11 @@ def estimate_snapshot(force=False):
                 if name != "trae":
                     mpaid_rows, _free = _split_free_rows(vrows)
                 else:
+                    # Trae 没有逐请求扣费（credit_reported 恒 false），不能用
+                    # credit 过滤，否则一条样本都留不下。官方倍率只需要 token
+                    # 结构，所以这里只排除「上游没报 usage」的行。
                     mpaid_rows = [r for r in vrows
-                                  if not r.get("usage_missing")
-                                  and r.get("credit_reported") is True]
+                                  if not r.get("usage_missing")]
                 entry_model["official"] = _official_vs_ours(
                     name, label, public, mpaid_rows,
                     _purchase_economics(name, vrealm), entry_model.get("rate_per_mtok"))
