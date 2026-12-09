@@ -567,6 +567,8 @@ def upstream_rows(up):
             with _urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             rows = [m for m in (data.get("data") or []) if m.get("id")]
+            if _fra_is_engine(up):
+                rows = _fra_filter_model_rows(rows)
     except Exception as exc:
         log(f"models[{up['name']}] 上游不可用: {type(exc).__name__}: {exc}")
         rows = None
@@ -574,6 +576,33 @@ def upstream_rows(up):
         with _catalog_lock:
             _catalog_cache[up["name"]] = (now, rows)
     return rows
+
+
+#: FRA 的模型 id 自带渠道前缀（`xiaohuanxiong/sn-...`）。网关按「平台/模型」
+#: 组装对外名，不剥掉这层就会变成 `raccoon/xiaohuanxiong/sn-...`。
+_FRA_RACCOON_PREFIX = "xiaohuanxiong/"
+
+
+def _fra_filter_model_rows(rows):
+    """只留 FRA 里属于小浣熊渠道的模型，并剥掉渠道前缀。
+
+    FRA 是 45 渠道聚合网关，它的 /v1/models 会同时列出 kilo-free、
+    opencode-zen-free 等渠道的模型。这些不属于「小浣熊平台」，混进来会让
+    平台卡片显示别的渠道的模型名（本次实测看到 31 个，其中 9 个才是小浣熊）。
+    """
+    out = []
+    for m in rows:
+        mid = str(m.get("id") or "")
+        if not mid.startswith(_FRA_RACCOON_PREFIX):
+            continue
+        bare = mid[len(_FRA_RACCOON_PREFIX):]
+        if not bare:
+            continue
+        # 复制一份改 id，别改上游返回的原对象（缓存里可能有别名引用）
+        row = dict(m)
+        row["id"] = bare
+        out.append(row)
+    return out
 
 
 def upstream_models(up):
@@ -1072,9 +1101,18 @@ def _codearts_workbuddy(up):
             and str(up.get("codearts_backend") or "").strip().lower() == "workbuddy")
 
 
-def _upstream_headers(up, extra=None):
+def _upstream_headers(up, extra=None, media=False):
+    """构造发往上游的头。
+
+    `media=True` 时用 `media_api_key`（若配置）替换 `api_key`：小浣熊对话走
+    FRA、生图走 xhx2api，两个引擎的 Key 不同，不能混用（见 _upstream_base）。
+    """
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
-    key = (up.get("api_key") or "").strip()
+    key = ""
+    if media:
+        key = str(up.get("media_api_key") or "").strip()
+    if not key:
+        key = (up.get("api_key") or "").strip()
     if key:
         headers["Authorization"] = "Bearer " + key
     # 每个上游的固定附加头（codearts→WorkBuddy 需要 X-Realm: codearts）。
@@ -2501,12 +2539,31 @@ _raccoon_price_cache = {"ts": 0.0, "price": None}
 RACCOON_PRICE_TTL = 300.0
 
 
+def _media_panel_request(up, path, timeout=10):
+    """向媒体引擎（xhx2api）的 /panel/api 发一次请求。
+
+    生图单价、逐账号账单这些只在 xhx2api 里（FRA 没有生图，也没有逐请求积分）。
+    走 `media_base_url` + `media_api_key`，与 `forward(media=True)` 同一对
+    地址/凭据，保证「谁接的请求就从谁那里读账」。
+    """
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    key = str(up.get("media_api_key") or up.get("api_key") or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    req = urllib.request.Request(
+        _upstream_base(up, media=True).rstrip("/") + path, headers=headers)
+    with _urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 def _raccoon_image_price(up):
     """从积分账单里取最近一笔「图片生成」的扣费，作为每张图的实测单价。
 
-    xhx2api 的生图响应只有 token，没有 credit；真实扣费在
+    生图响应只有 token，没有 credit；真实扣费在 xhx2api 的
     /panel/api/accounts/{uid}/bills 的 event_name「任务消耗 · 图片生成」里。
     取最近一笔（账单按时间倒序），5 分钟缓存；没有样本返回 None，不猜。
+
+    必须走媒体引擎（见 _media_panel_request）：换引擎后对话在 FRA，账单不在那里。
     """
     now = time.time()
     with _raccoon_price_lock:
@@ -2515,8 +2572,7 @@ def _raccoon_image_price(up):
     price = None
     latest = None
     try:
-        overview = engine_request(up, "GET", "/panel/api/overview",
-                                  auth="bearer", timeout=10)
+        overview = _media_panel_request(up, "/panel/api/overview", timeout=10)
         accounts = overview.get("accounts") if isinstance(overview, dict) else []
     except Exception:
         accounts = []
@@ -2527,10 +2583,9 @@ def _raccoon_image_price(up):
         try:
             # 单账号账单失败只跳过该账号：整轮中止会把一次网络抖动放大成
             # 「所有模型未实测」并缓存 5 分钟。
-            bills = engine_request(
-                up, "GET",
-                f"/panel/api/accounts/{quote(uid, safe='')}/bills?limit=100",
-                auth="bearer", timeout=15)
+            bills = _media_panel_request(
+                up, f"/panel/api/accounts/{quote(uid, safe='')}/bills?limit=100",
+                timeout=15)
         except Exception:
             continue
         rows = (bills.get("bills") if isinstance(bills, dict) else bills) or []
@@ -2555,8 +2610,24 @@ def _raccoon_image_price(up):
     return price
 
 
+def _media_model_rows(up):
+    """从**媒体出口**拉 /v1/models 原始行。
+
+    换引擎后对话在 FRA、生图在 xhx2api（`media_base_url`）。生图模型只在
+    xhx2api 的目录里（FRA 完全不暴露生图），所以媒体目录必须走媒体地址，
+    不能复用 `upstream_rows(up)`（那个走 base_url = FRA）。
+    """
+    req = urllib.request.Request(
+        _upstream_base(up, media=True).rstrip("/") + "/v1/models",
+        headers=_upstream_headers(up, media=True),
+    )
+    with _urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    return [m for m in (data.get("data") or []) if m.get("id")]
+
+
 def _raccoon_media_fetch(force=False):
-    """xhx2api 的生图模型：/v1/models 里 capabilities.image=true 的行。
+    """小浣熊的生图模型：媒体出口 /v1/models 里 capabilities.image=true 的行。
 
     xhx2api 的生图通道忽略 model，raccoon-image-gen / gpt-image-* / dall-e-*
     都是同一条上游通道；这里把引擎列出的每个 id 都作为独立媒体模型展示，
@@ -2570,13 +2641,13 @@ def _raccoon_media_fetch(force=False):
     models, errors = [], {}
     if up and platform_enabled("raccoon"):
         try:
-            rows = upstream_rows(up)
+            rows = _media_model_rows(up)
         except Exception as exc:
             rows, errors["active"] = None, f"{type(exc).__name__}: {exc}"
         if rows is None and "active" not in errors:
-            # upstream_rows 失败返回 None 不抛异常；不显式标注的话「引擎挂了」
-            # 和「引擎没配生图模型」在媒体页看起来一样。
-            errors["active"] = "raccoon /v1/models 不可达"
+            # 取不到清单时显式标注：不标注的话「引擎挂了」和「引擎没配生图模型」
+            # 在媒体页看起来一样。
+            errors["active"] = "raccoon 媒体出口 /v1/models 不可达"
         found = []
         for row in rows or []:
             caps = row.get("capabilities")
@@ -2811,11 +2882,31 @@ HOP_HEADERS = {
 }
 
 
-def _connect(up):
-    parts = urlsplit(up["base_url"])
+def _connect(up, media=False):
+    parts = urlsplit(_upstream_base(up, media=media))
     if parts.scheme == "https":
         return HTTPSConnection(parts.netloc, timeout=600)
     return HTTPConnection(parts.netloc, timeout=600)
+
+
+def _upstream_base(up, media=False):
+    """上游基础地址。媒体请求可用 `media_base_url` 单独指向另一个引擎。
+
+    ── 为什么需要这个覆盖（2026-12 换引擎）──────────────────────────
+    小浣熊的对话切到了 FRA（仍在维护），但 FRA 没有生图通道，而网关的生图
+    链路深度绑定 `raccoon` 这个名字（resolve_media_model / forward / 目录合并
+    共 41 处）。与其改这 41 处，不如让媒体请求走另一个地址：
+
+        base_url        → FRA（对话、账号、积分）
+        media_base_url  → xhx2api（只做生图，量很小）
+
+    没配 media_base_url 时行为完全不变（返回 base_url），所以老部署不受影响。
+    """
+    if media:
+        alt = str(up.get("media_base_url") or "").strip()
+        if alt:
+            return alt
+    return up["base_url"]
 
 
 def _upstream_path(up, path):
@@ -2823,17 +2914,20 @@ def _upstream_path(up, path):
     return (base + path) if base else path
 
 
-def forward(up, method, path, body, client_headers, stream):
+def forward(up, method, path, body, client_headers, stream, media=False):
     """把请求转发到上游，返回 (status, headers, 响应迭代器/字节)。
 
     stream=True 走 SSE 分块；stream="raw" 用于二进制/大文件透传（视频产物），
     不缓冲、不改 Content-Type、不覆盖 Accept。
+
+    media=True 表示这是生图/视频请求：走 `media_base_url` 与 `media_api_key`
+    （小浣熊对话在 FRA、生图在 xhx2api，两个引擎分开，见 _upstream_base）。
     """
-    conn = _connect(up)
+    conn = _connect(up, media=media)
     streaming = False  # relay 生成器路径由生成器自己的 finally 关闭连接
     try:
         try:
-            headers = _upstream_headers(up)
+            headers = _upstream_headers(up, media=media)
             for k, v in (client_headers or {}).items():
                 lower = k.lower()
                 if lower in ("x-api-key", "x-panel-token"):
@@ -4094,12 +4188,25 @@ def platform_status(up):
     if name == "codearts":
         out["codearts_backend"] = "workbuddy" if _codearts_workbuddy(up) else "codearts2api"
     try:
-        # hub 系引擎是 /health；xhx2api 与旧 codearts2api 用 /healthz。
-        # WorkBuddy CodeArts 出口沿用 WorkBuddy 的 /health。
-        health_path = ("/health" if _codearts_workbuddy(up)
-                       else "/healthz" if name in ("raccoon", "codearts")
-                       else "/health")
+        # 探活路径按引擎分：
+        #   hub 系（workbuddy / trae）  → /health（免鉴权）
+        #   xhx2api（老小浣熊）         → /healthz
+        #   FRA（新小浣熊）             → /api/status（**需要 Bearer Key**，
+        #                                 它没有免鉴权的健康端点）
+        #   WorkBuddy CodeArts 出口     → 沿用 WorkBuddy 的 /health
+        if _codearts_workbuddy(up):
+            health_path = "/health"
+        elif name == "raccoon" and _fra_is_engine(up):
+            health_path = "/api/status"
+        elif name in ("raccoon", "codearts"):
+            health_path = "/healthz"
+        else:
+            health_path = "/health"
         req = urllib.request.Request(up["base_url"].rstrip("/") + health_path)
+        if name == "raccoon" and _fra_is_engine(up):
+            key = (up.get("api_key") or "").strip()
+            if key:
+                req.add_header("Authorization", "Bearer " + key)
         with _urlopen(req, timeout=5) as resp:
             raw = resp.read().decode("utf-8", "replace").strip()
         try:
@@ -4108,7 +4215,7 @@ def platform_status(up):
             # codearts2api 的 /healthz 是纯文本 "ok"，不是 JSON。
             body = raw
         # 各引擎 health 形状不同：hub 系 {"ok": true}，Buddy2api {"status": "ok"}，
-        # codearts2api 纯文本 "ok"。
+        # codearts2api 纯文本 "ok"，FRA {"ok": true, "data": {...}}。
         if isinstance(body, str):
             out["health"] = body.lower() == "ok"
         elif "ok" in body:
@@ -7260,7 +7367,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             target = path + ("?" + query if query else "")
             status, headers, data = forward(up, "POST", target, payload,
-                                            dict(self.headers.items()), False)
+                                            dict(self.headers.items()), False, media=True)
         except (OSError, TimeoutError, HTTPException) as exc:
             log(f"upstream[{up['name']}] 媒体请求失败: {type(exc).__name__}: {exc}")
             return self._send_json(502, {"error": {

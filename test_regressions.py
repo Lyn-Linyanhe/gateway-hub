@@ -171,7 +171,7 @@ class GatewayTests(unittest.TestCase):
             def request(self, *args, **kwargs): pass
             def getresponse(self): return Response()
             def close(self): pass
-        self.ns.update(_connect=lambda _: Connection(), _upstream_headers=lambda _: {},
+        self.ns.update(_connect=lambda *_, **__: Connection(), _upstream_headers=lambda *_, **__: {},
                        _upstream_path=lambda _, p:p, HOP_HEADERS=set())
         status, headers, body = self.ns['forward']({}, 'POST', '/', b'{}', {}, True)
         self.assertEqual(status, 200)
@@ -1753,7 +1753,8 @@ class GatewayTests(unittest.TestCase):
             def read(self): return b'{"status":"ok"}'
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
-                          '_known_num', '_raccoon_points_audit', '_codearts_workbuddy'},
+                          '_known_num', '_raccoon_points_audit', '_codearts_workbuddy',
+                          '_fra_is_engine'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867',
@@ -1826,7 +1827,8 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
                           '_known_num', '_epoch_seconds', '_expiry_row',
-                          '_raccoon_points_audit', '_codearts_workbuddy'},
+                          '_raccoon_points_audit', '_codearts_workbuddy',
+                          '_fra_is_engine'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867'}]},
@@ -1867,7 +1869,8 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
                           '_known_num', '_epoch_seconds', '_expiry_row',
-                          '_raccoon_points_audit', '_codearts_workbuddy'},
+                          '_raccoon_points_audit', '_codearts_workbuddy',
+                          '_fra_is_engine'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867'}]},
@@ -1900,7 +1903,8 @@ class GatewayTests(unittest.TestCase):
         scope = isolated(ROOT / 'router.py',
                          {'platform_status', 'normalize_raccoon', '_shanghai_today',
                           '_known_num', '_epoch_seconds', '_expiry_row',
-                          '_raccoon_points_audit', '_codearts_workbuddy'},
+                          '_raccoon_points_audit', '_codearts_workbuddy',
+                          '_fra_is_engine'},
                          {'urllib': __import__('urllib.request'),
                           'CONFIG': {'upstreams': [{'name': 'raccoon',
                                                     'base_url': 'http://127.0.0.1:7867'}]},
@@ -2945,7 +2949,7 @@ class GatewayTests(unittest.TestCase):
             def getresponse(self): return Response()
             def close(self): self.closed = True
         conn = Connection()
-        self.ns.update(_connect=lambda _: conn, _upstream_headers=lambda _: {},
+        self.ns.update(_connect=lambda *_, **__: conn, _upstream_headers=lambda *_, **__: {},
                        _upstream_path=lambda _, p:p, HOP_HEADERS=set())
         status, headers, chunks = self.ns['forward']({}, 'GET', '/', None, {}, 'raw')
         self.assertEqual(status, 200)
@@ -3005,7 +3009,7 @@ class GatewayTests(unittest.TestCase):
     def test_raccoon_image_price_from_bills(self):
         calls = []
 
-        def fake(up, method, path, body=None, auth=None, timeout=None):
+        def fake(up, path, timeout=None):
             calls.append(path)
             if path.endswith("/overview"):
                 return {"accounts": [{"uid": "u1"}]}
@@ -3017,7 +3021,7 @@ class GatewayTests(unittest.TestCase):
             ]}
 
         scope = isolated(ROOT / "router.py", {"_raccoon_image_price"}, {
-            "engine_request": fake,
+            "_media_panel_request": fake,
             "_raccoon_price_lock": threading.Lock(),
             "_raccoon_price_cache": {"ts": 0.0, "price": None},
             "RACCOON_PRICE_TTL": 300,
@@ -3029,8 +3033,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         # 没有图片账单时返回 None，不猜
         scope["_raccoon_price_cache"].update(ts=0.0, price=None)
-        scope["engine_request"] = lambda *a, **k: (
-            {"accounts": [{"uid": "u1"}]} if str(a[2]).endswith("/overview")
+        scope["_media_panel_request"] = lambda up, path, timeout=None: (
+            {"accounts": [{"uid": "u1"}]} if str(path).endswith("/overview")
             else {"bills": [{"created_at": "2026-11-19T01:30:00+08:00",
                              "points": -4, "event_name": "对话消耗"}]})
         self.assertIsNone(scope["_raccoon_image_price"]({"name": "raccoon"}))
@@ -3038,7 +3042,7 @@ class GatewayTests(unittest.TestCase):
     def test_raccoon_image_price_skips_failed_account(self):
         calls = []
 
-        def fake(up, method, path, body=None, auth=None, timeout=None):
+        def fake(up, path, timeout=None):
             calls.append(path)
             if path.endswith("/overview"):
                 return {"accounts": [{"uid": "u1"}, {"uid": "u2"}]}
@@ -3048,7 +3052,7 @@ class GatewayTests(unittest.TestCase):
                                "event_name": "任务消耗 · 图片生成"}]}
 
         scope = isolated(ROOT / "router.py", {"_raccoon_image_price"}, {
-            "engine_request": fake,
+            "_media_panel_request": fake,
             "_raccoon_price_lock": threading.Lock(),
             "_raccoon_price_cache": {"ts": 0.0, "price": None},
             "RACCOON_PRICE_TTL": 300,
@@ -3062,7 +3066,7 @@ class GatewayTests(unittest.TestCase):
             "CONFIG": {"upstreams": [{"name": "raccoon"}]},
             "platform_enabled": lambda name: True,
             "_upstream_by_name": lambda name: {"name": "raccoon"},
-            "upstream_rows": lambda up: None,
+            "_media_model_rows": lambda up: None,
             "_raccoon_image_price": lambda up: None,
             "_raccoon_media_lock": threading.Lock(),
             "_raccoon_media_cache": {"ts": 0.0, "models": [], "errors": {}},
@@ -3072,7 +3076,7 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(models, [])
         self.assertIn("不可达", errors.get("active", ""))
         # 目录恢复：规范 id 排最前、其余保持引擎顺序；别名登记在规范行上供 fallback
-        scope["upstream_rows"] = lambda up: [
+        scope["_media_model_rows"] = lambda up: [
             {"id": "dall-e-2", "capabilities": {"image": True}},
             {"id": "raccoon-image-gen", "capabilities": {"image": True}},
             {"id": "gpt-image-1", "capabilities": {"image": True}}]
@@ -5330,6 +5334,59 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         self.assertEqual(out["days"], [], "不能伪造逐日数据")
         self.assertEqual(out["granularity"], "total_only")
         self.assertEqual(out["total_tokens"], 16)
+
+    def test_fra_model_rows_filtered_and_prefix_stripped(self):
+        """FRA 是 45 渠道聚合，/v1/models 会混入别的渠道；只留小浣熊并剥前缀。
+
+        不剥前缀会变成 raccoon/xiaohuanxiong/sn-...；不过滤会把 kilo-free 等
+        别的渠道模型挂到小浣熊平台卡片下（实测 31 个里只有 9 个是小浣熊）。
+        """
+        names = ["_fra_filter_model_rows"]
+        scope = isolated(ROOT / "router.py", names)
+        scope["_FRA_RACCOON_PREFIX"] = "xiaohuanxiong/"
+        rows = [
+            {"id": "xiaohuanxiong/sn-deepseek-v4-1-flash-1017", "capabilities": {"image": False}},
+            {"id": "xiaohuanxiong/raccoon-image-gen", "capabilities": {"image": True}},
+            {"id": "kilo-free/kilo-auto/free"},
+            {"id": "opencode-zen-free/longcat-2.5-free"},
+            {"id": "xiaohuanxiong/"},  # 只有前缀、没有模型名 → 丢弃
+        ]
+        out = scope["_fra_filter_model_rows"](rows)
+        ids = [r["id"] for r in out]
+        self.assertEqual(ids, ["sn-deepseek-v4-1-flash-1017", "raccoon-image-gen"])
+        # 原始对象不能被就地改写（缓存里可能还有引用）
+        self.assertEqual(rows[0]["id"], "xiaohuanxiong/sn-deepseek-v4-1-flash-1017")
+        # 其余字段要保留（capabilities.image 用于媒体目录）
+        self.assertTrue(out[1]["capabilities"]["image"])
+
+    def test_media_base_url_splits_chat_and_image_engines(self):
+        """对话在 FRA、生图在 xhx2api 时，媒体请求必须走 media_base_url。
+
+        换引擎后 FRA 没有生图通道，xhx2api 保留只做生图。两者地址与 Key 都不同，
+        混用会把生图请求发到不支持的引擎上。
+        """
+        names = ["_upstream_base", "_upstream_headers"]
+        scope = isolated(ROOT / "router.py", names)
+        base = scope["_upstream_base"]
+        headers = scope["_upstream_headers"]
+
+        up = {
+            "base_url": "http://127.0.0.1:8787",
+            "media_base_url": "http://127.0.0.1:7867",
+            "api_key": "fra-key",
+            "media_api_key": "xhx-key",
+        }
+        # 对话走 base_url + api_key
+        self.assertEqual(base(up), "http://127.0.0.1:8787")
+        self.assertEqual(headers(up)["Authorization"], "Bearer fra-key")
+        # 媒体走 media_base_url + media_api_key
+        self.assertEqual(base(up, media=True), "http://127.0.0.1:7867")
+        self.assertEqual(headers(up, media=True)["Authorization"], "Bearer xhx-key")
+        # 没配 media_* 时行为完全不变（老部署不受影响）
+        plain = {"base_url": "http://127.0.0.1:7867", "api_key": "k"}
+        self.assertEqual(base(plain), "http://127.0.0.1:7867")
+        self.assertEqual(base(plain, media=True), "http://127.0.0.1:7867")
+        self.assertEqual(headers(plain, media=True)["Authorization"], "Bearer k")
 
     def test_fra_overview_merges_credits_from_quotas(self):
         """余额在 /api/quotas 而不在 /api/accounts，overview 必须合并两处。
