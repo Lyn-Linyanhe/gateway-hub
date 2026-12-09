@@ -12,6 +12,15 @@
 - 额度预估增加人民币性价比口径：config 新增 `account_purchase`（按平台配置买号价 `price_cny` 与初始积分 `initial_credits`），模型行输出 `rmb_per_100m`（跑 1 亿 token 需要多少元）和 `tokens_per_cny`，并保留 `rmb_per_mtok` 兼容字段；支持 `daily_checkin_credits`（可写数字或按 `cn`/`intl` 分区的映射）与 `checkin_days`（默认 20 天），再输出 `rmb_per_100m_checkin`、`tokens_per_cny_checkin` 和摊薄后的 `effective_rmb_per_credit`。`realms` 可限定采购方案适用的区（WorkBuddy 只买国内号时配 `["cn"]`，国际版账号不送积分，`-sg`/国际模型因此不出人民币价）。看板每个模型块同时显示裸买号价与「含签到 N 天」两行，平台头显示买号折算；另提供按 ¥/亿 token 升序的 `rmb_comparison`。只用于同一模型在不同平台或不同买号方案之间的比较；未配置采购信息时不出人民币字段，不拿官方充值价猜。
 - 额度预估新增「官方 API 倍率」：config 新增 `official_pricing.models`（官方三档价 `cache_hit` / `cache_miss` / `output`，元/百万 token，可标 `band=peak/offpeak`），模型行输出 `official`（`ratio` = 我们 ÷ 官方、`official_cny`、`our_cny`、`hit_rate`、各档 token 数）。倍率**用同一批实测请求的真实 prompt / cached / completion 分别乘官方三档价累加**，再和买号摊分成本相除，因此缓存命中率天然一致，不需要假设，也不能用「我们的分/Mtok」直接除官方某一档价。看板模型块显示「官方 API ×0.033 · 高峰价 · 命中 91.6%」。缺官方价、缺收费样本或缺采购价时不出数。
 
+### 更换小浣熊引擎（xhx2api → free-riding-agent）
+
+- **背景**：xhx2api 上游自 2026-11-26 起 13 天零提交，作者已不维护这条线（其本人的其他仓库仍在更新）；同时实测出三个会在真实账号上产生副作用的缺陷。改为对话走 [free-riding-agent](https://github.com/ThedoRap/free-riding-agent)（仍在维护），生图留在 xhx2api。
+- 网关加一层引擎适配：`engine_request` 按 `engine_kind=fra` 做「端点 + 响应」翻译，把 FRA 的 `/api/accounts`、`/api/quotas`、`/api/logs`、`/api/logs/stats`、`/api/tasks/run` 映射回 `router.py` 里 31 处 `/panel/api/*` 的形状，调用方无感。未映射的路径返回空结构而非抛错——「顺便取一下」的可选端点缺失不该让整页失败。FRA 的 `/api/accounts` 不带余额（在 `/api/quotas` 里），overview 额外合并一次，配额端点失败时余额降级为未知、账号列表照常。
+- 双引擎接法：上游新增一对媒体专用地址与凭据（`media_base_url` / `media_api_key`），对话走 `base_url`、生图走 `media_base_url`。没配 `media_*` 时行为完全不变。生图目录与「分/张」实测单价改从媒体引擎读——FRA 完全不暴露生图（目录里 0 个图片模型），单价只在 xhx2api 的图片生成账单里。
+- 探活路径按引擎分：FRA 用 `/api/status` 且**需要 Bearer Key**（它没有免鉴权的健康端点），不再沿用 xhx2api 的 `/healthz`；否则平台卡恒显示 offline。
+- FRA 的 `/v1/models` 是 45 渠道聚合且 id 自带渠道前缀，网关侧过滤只留 `xiaohuanxiong/` 并剥前缀——否则对外名会变成 `raccoon/xiaohuanxiong/sn-...`，且 kilo-free 等别的渠道模型会被挂到小浣熊平台下（实测 31 个里只有 9 个是小浣熊）。
+- 端到端实测（真号）：对话 `raccoon/sn-deepseek-v4-1-flash-1017` 返回 200；生图 `raccoon/gpt-image-2` 返回 288KB PNG；平台卡 `health=True`、5 个账号、`balance_state=complete`。回归测试 179 个通过。
+
 ### 修复
 
 - 小浣熊余量评估不再因 xhx2api 重启而退化成「样本不足」：`/panel/api/requests` 只读内存环形缓冲（重启即空），网关现在同时读取 xhx2api 按日归档的 `data/requests/requests-*.jsonl`，合并去重后再与积分账单/请求关联表匹配。归档目录优先取 upstream 的 `request_archive`，否则从其 `-config` 的 `state_file` 推导。
