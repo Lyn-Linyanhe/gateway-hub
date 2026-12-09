@@ -2469,19 +2469,56 @@ _wb_media_lock = threading.Lock()
 _wb_media_cache = {"ts": 0.0, "models": [], "errors": {}}
 _media_link_secret = secrets.token_bytes(32)
 
+#: 媒体产物直链的允许形态。
+#:
+#:   /v1/videos/{id}/content?t=...   workbuddy 的视频产物（引擎回相对路径）
+#:   /v1/images/{name}               xhx2api 的生图产物（引擎回绝对 URL，
+#:                                   换引擎后由网关重写成这个形态）
+#:
+#: 只放行这两类**具体路径**，不做通配——直链是免鉴权下载入口（见
+#: _media_download_allowed），放开成任意路径等于给公网开一个无鉴权代理。
+_MEDIA_LINK_VIDEO_RE = re.compile(r"/v1/videos/[A-Za-z0-9_-]+/content\?[^#]*")
+_MEDIA_LINK_IMAGE_RE = re.compile(r"/v1/images/[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+def _media_link_target_ok(path):
+    """路径是否属于允许直链的媒体产物（不含签名部分）。"""
+    if not isinstance(path, str) or not path:
+        return False
+    if _MEDIA_LINK_VIDEO_RE.fullmatch(path):
+        return True
+    # 图片名不允许出现 `..`（防路径穿越）；上面的字符集已排除 `/`，
+    # 这里再显式挡一次，避免将来放宽字符集时留洞。
+    if _MEDIA_LINK_IMAGE_RE.fullmatch(path):
+        return ".." not in path
+    return False
+
 
 def _media_link_signature(target, expires):
     message = f"{target}|{expires}".encode("utf-8")
     return hmac.new(_media_link_secret, message, hashlib.sha256).hexdigest()
 
 
+#: 直链签名尾部的形态。分隔符两种都要认：
+#:   `&gw_exp=`  路径本身已带查询串（视频 `/v1/videos/x/content?t=1`）
+#:   `?gw_exp=`  路径没有查询串（图片 `/v1/images/x.png`）
+#:
+#: ── 为什么要写成一条正则（2026-12 实测）───────────────────────
+#: 旧实现只 `rpartition("&gw_exp=")`，图片直链（`?gw_exp=`）永远验不过 ——
+#: 网关自己生成的链接自己拒绝。单元测试第一次跑就抓到了。
+_MEDIA_LINK_SUFFIX_RE = re.compile(
+    r"(?P<target>.+?)[?&]gw_exp=(?P<expires>[0-9]{1,12})&gw_sig=(?P<sig>[0-9a-f]{64})")
+
+
 def _media_download_allowed(target):
-    original, sep, signature = target.rpartition("&gw_exp=")
-    if not sep or not re.fullmatch(r"/v1/videos/[A-Za-z0-9_-]+/content\?[^#]*", original):
+    match = _MEDIA_LINK_SUFFIX_RE.fullmatch(target or "")
+    if not match:
         return False
-    expires, sep, supplied = signature.partition("&gw_sig=")
-    if not sep or not re.fullmatch(r"[0-9]{1,12}", expires):
+    original = match.group("target")
+    if not _media_link_target_ok(original):
         return False
+    expires = match.group("expires")
+    supplied = match.group("sig")
     deadline = int(expires)
     return (time.time() <= deadline <= time.time() + 3601
             and hmac.compare_digest(supplied, _media_link_signature(original, expires)))
@@ -2635,6 +2672,48 @@ def _raccoon_image_price(up):
         # 用抓取结束的时刻记缓存：抓取耗时不吃掉有效 TTL。
         _raccoon_price_cache.update(ts=time.time(), price=price)
     return price
+
+
+def _media_url_to_local_path(url):
+    """把「指向媒体引擎的绝对产物 URL」剥成网关本地路径；不是则返回 None。
+
+    ── 只剥自己人（2026-12 换引擎后新增）───────────────────────────
+    xhx2api 的生图响应回的是它自己的地址：
+        http://127.0.0.1:7867/v1/images/19aa3c...png
+    本机客户端能下载，但经 Cloudflare 隧道进来的客户端拿到的是 `127.0.0.1`，
+    必然打不开。
+
+    这里只接受**媒体引擎的 host 或环回地址**，且路径必须落在
+    `_MEDIA_LINK_IMAGE_RE` 的白名单里。外部任意域名一律不剥 —— 否则这个函数
+    就成了「把上游返回的任何 URL 改写成可代理路径」的入口，等于开一个无鉴权
+    的任意 URL 代理。
+    """
+    if "://" not in url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https"):
+        return None
+    path = parts.path or ""
+    if not _MEDIA_LINK_IMAGE_RE.fullmatch(path):
+        return None
+    if ".." in path:
+        return None
+    host = (parts.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        # 非环回时必须是当前媒体引擎的 host
+        up = _upstream_by_name("raccoon")
+        allowed = set()
+        if up:
+            try:
+                allowed.add((urlsplit(_upstream_base(up, media=True)).hostname or "").lower())
+            except ValueError:
+                pass
+        if host not in allowed:
+            return None
+    return path
 
 
 def _media_model_rows(up):
@@ -6707,6 +6786,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._health()
         normalized_target = path + ("?" + query if query else "")
         if _media_download_allowed(normalized_target):
+            # 视频产物在 workbuddy、图片产物在媒体引擎（raccoon/xhx2api），
+            # 按路径分派——两者都靠签名鉴权，不带网关 Key。
+            if path.startswith("/v1/images/"):
+                return self._media_image_get()
             return self._media_video_get()
         if not self._authorized():
             return self._deny(401, getattr(self, "auth_error", "") or "API Key 缺失或不正确")
@@ -7260,18 +7343,35 @@ class Handler(BaseHTTPRequestHandler):
         return f"http://127.0.0.1:{port}"
 
     def _abs_media_url(self, url):
-        """引擎回的是相对产物路径（/v1/videos/...?t=签名）；转成网关直链。
+        """把引擎回的产物地址转成**网关签名直链**。
 
-        签名 token 自带鉴权，<video>/浏览器直接打开也能下载；不带网关 Key。
+        两种形态都要处理：
+
+          1. 相对路径 `/v1/videos/.../content?t=签名`（workbuddy 视频）
+          2. **绝对 URL** `http://127.0.0.1:7867/v1/images/xxx.png`（xhx2api 生图）
+
+        第 2 种是换引擎后才暴露的问题：引擎回的是自己的内网地址，本机客户端
+        能下载，但通过 Cloudflare 隧道进来的客户端拿到的是 `127.0.0.1`，
+        必然打不开。所以把「指向媒体引擎的绝对地址」剥成路径，再由网关代理。
+
+        签名 token 自带鉴权，`<video>`/`<img>`/浏览器直接打开也能下载，
+        不需要带网关 Key。
         """
-        if (isinstance(url, str)
-                and re.fullmatch(r"/v1/videos/[A-Za-z0-9_-]+/content\?[^#]*", url)):
-            port = CONFIG.get("listen_port") or 8787
-            expires = str(int(time.time()) + 3600)
-            signature = _media_link_signature(url, expires)
-            origin = self._media_origin(getattr(self, "headers", None), port)
-            return f"{origin}{url}&gw_exp={expires}&gw_sig={signature}"
-        return url
+        if not isinstance(url, str) or not url:
+            return url
+        path = None
+        if _MEDIA_LINK_VIDEO_RE.fullmatch(url):
+            path = url
+        else:
+            path = _media_url_to_local_path(url)
+        if path is None:
+            return url
+        port = CONFIG.get("listen_port") or 8787
+        expires = str(int(time.time()) + 3600)
+        signature = _media_link_signature(path, expires)
+        origin = self._media_origin(getattr(self, "headers", None), port)
+        sep = "&" if "?" in path else "?"
+        return f"{origin}{path}{sep}gw_exp={expires}&gw_sig={signature}"
 
     def _media_rewrite(self, obj, client_facing):
         if not isinstance(obj, dict):
@@ -7384,6 +7484,34 @@ class Handler(BaseHTTPRequestHandler):
                 "message": f"上游 {up['name']} 不可达: {exc}", "type": "upstream_error"}})
         log(f"media {path} model={client_facing or '(默认)'} -> HTTP {status}")
         self._relay_media_json(status, headers, data, client_facing)
+
+    def _media_image_get(self):
+        """代理媒体引擎的生图产物（`/v1/images/{name}`，免鉴权、靠签名）。
+
+        ── 为什么要网关自己代理（2026-12 换引擎后）─────────────────────
+        xhx2api 生图后回的是**它自己的地址** `http://127.0.0.1:7867/v1/images/..`。
+        从公网（Cloudflare 隧道）进来的客户端拿到 `127.0.0.1` 必然打不开。
+        `_abs_media_url` 已经把响应里的地址改写成网关签名直链，这个处理器
+        负责把那个直链转发到媒体引擎。
+
+        安全边界：
+          · 只接受 `_MEDIA_LINK_IMAGE_RE` 白名单内的文件名（`_media_download_allowed`
+            已在路由处校验签名，这里再核一次路径形态）；
+          · 只转发给配置的媒体引擎（`media_base_url`），不跟随任何跳转；
+          · 不带网关 Key 出去，用媒体的 `media_api_key`。
+        """
+        path, _query = _request_target(self.path)
+        if not _MEDIA_LINK_IMAGE_RE.fullmatch(path) or ".." in path:
+            return self._deny(404, "未知的媒体产物路径")
+        up = _upstream_by_name("raccoon")
+        if not up or not platform_enabled("raccoon"):
+            return self._deny(409, "平台 `raccoon` 已在控制台停用")
+        try:
+            status, headers, chunks = forward(up, "GET", path, None, {}, "raw", media=True)
+        except (OSError, TimeoutError, HTTPException) as exc:
+            return self._send_json(502, {"error": {
+                "message": f"媒体引擎不可达: {exc}", "type": "upstream_error"}})
+        return self._relay_binary(status, headers, chunks)
 
     def _media_video_get(self):
         up = self._media_upstream()

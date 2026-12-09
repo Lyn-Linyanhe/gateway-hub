@@ -60,11 +60,30 @@ def isolated(path, names, extra=None):
 
 
 def constant(path, name):
+    """读 router.py 里的模块级常量。
+
+    `re.compile("...")` 形态的常量（正则白名单）用 literal_eval 读不了，
+    这里额外支持：把调用节点的唯一字符串参数取出来重新 compile。
+    这样测试用的就是源码里那份模式本身，不必在测试里抄一遍 ——
+    抄一遍的话源码改了测试还是绿的（本项目踩过这个坑）。
+    """
     tree = _ast_for(path)
     for node in tree.body:
-        if isinstance(node, ast.Assign) and any(
-                isinstance(target, ast.Name) and target.id == name for target in node.targets):
-            return ast.literal_eval(node.value)
+        if not isinstance(node, ast.Assign):
+            continue
+        if not any(isinstance(target, ast.Name) and target.id == name
+                   for target in node.targets):
+            continue
+        value = node.value
+        if (isinstance(value, ast.Call)
+                and isinstance(value.func, ast.Attribute)
+                and value.func.attr == "compile"
+                and getattr(value.func.value, "id", "") == "re"
+                and len(value.args) == 1
+                and isinstance(value.args[0], ast.Constant)
+                and isinstance(value.args[0].value, str)):
+            return re.compile(value.args[0].value)
+        return ast.literal_eval(value)
     raise KeyError(name)
 
 
@@ -88,7 +107,8 @@ class GatewayTests(unittest.TestCase):
             "_estimate_at", "_action_status", "_request_target",
             "_media_supports_tag", "_trae_consumption_rate", "_trae_spend_rate",
             "_trae_consumed_amount",
-            "_media_link_signature", "_media_download_allowed",
+            "_media_link_signature", "_media_download_allowed", "_media_link_target_ok",
+            "_media_url_to_local_path",
             "_media_multipart_reject", "_oversized_function_names",
             "_parse_token_remaining", "_codearts_workbuddy",
             "_checkin_spec",
@@ -118,6 +138,9 @@ class GatewayTests(unittest.TestCase):
              "ESTIMATE_EXCLUDED": constant(ROOT / "router.py", "ESTIMATE_EXCLUDED"),
              "CODECARTS_FUNCTION_NAME_LIMIT":
                  constant(ROOT / "router.py", "CODECARTS_FUNCTION_NAME_LIMIT"),
+             "_MEDIA_LINK_VIDEO_RE": constant(ROOT / "router.py", "_MEDIA_LINK_VIDEO_RE"),
+             "_MEDIA_LINK_IMAGE_RE": constant(ROOT / "router.py", "_MEDIA_LINK_IMAGE_RE"),
+             "_MEDIA_LINK_SUFFIX_RE": constant(ROOT / "router.py", "_MEDIA_LINK_SUFFIX_RE"),
              "CHECKIN_PATHS": constant(ROOT / "router.py", "CHECKIN_PATHS"),
              "_estimate_context": type("EstimateContext", (), {})(),
              "os": __import__('os'), "HERE": str(ROOT),
@@ -3887,6 +3910,7 @@ class GatewayTests(unittest.TestCase):
             "urlsplit": __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit,
             "_media_download_secret": b"offline-test-only",
             "_media_link_secret": b"offline-test-only",
+            "_MEDIA_LINK_SUFFIX_RE": constant(path, "_MEDIA_LINK_SUFFIX_RE"),
             "secrets": SimpleNamespace(token_urlsafe=make_id),
             "threading": SimpleNamespace(Thread=worker),
         })
@@ -5439,6 +5463,109 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         items = out["bills"]
         self.assertEqual(len(items), 1)
         self.assertIsNone(items[0]["points"], "FRA 没有逐请求积分，不能编造")
+
+    # ------------------------------------------------------------------
+    # 生图产物直链：引擎内部绝对 URL → 网关签名直链
+    # ------------------------------------------------------------------
+
+    def test_media_url_to_local_path_only_strips_own_engine(self):
+        """只剥「指向媒体引擎 / 环回」的产物地址；外部域名一律不碰。
+
+        这个函数的上游是**引擎返回的 URL**。如果对外部域名也做改写，网关就
+        成了「把任意上游 URL 变成本机可代理路径」的入口 —— 等于开一个无鉴权
+        的任意 URL 代理。
+        """
+        from urllib.parse import urlsplit
+        names = ["_media_url_to_local_path", "_upstream_base"]
+        scope = isolated(ROOT / "router.py", names, {
+            "_MEDIA_LINK_IMAGE_RE": constant(ROOT / "router.py", "_MEDIA_LINK_IMAGE_RE"),
+            "urlsplit": urlsplit,
+            "_upstream_by_name": lambda name: {
+                "name": "raccoon",
+                "base_url": "http://127.0.0.1:8799",
+                "media_base_url": "http://127.0.0.1:7867",
+            },
+        })
+        strip = scope["_media_url_to_local_path"]
+
+        # 引擎自己的地址 → 剥成路径
+        self.assertEqual(
+            strip("http://127.0.0.1:7867/v1/images/19aa3c.png"),
+            "/v1/images/19aa3c.png")
+        self.assertEqual(
+            strip("http://localhost:7867/v1/images/a.jpg"),
+            "/v1/images/a.jpg")
+        # 媒体引擎的**域名**形态（部署在远端时）也算自己人
+        scope["_upstream_by_name"] = lambda name: {
+            "name": "raccoon", "base_url": "http://engine.internal:8799",
+            "media_base_url": "http://engine.internal:7867",
+        }
+        self.assertEqual(
+            strip("http://engine.internal:7867/v1/images/x.png"),
+            "/v1/images/x.png")
+        # 外部域名 → 不剥（否则等于任意 URL 代理）
+        self.assertIsNone(strip("http://evil.example.com/v1/images/x.png"))
+        self.assertIsNone(strip("https://cdn.other.site/v1/images/x.png"))
+        # 非图片路径 → 不剥
+        self.assertIsNone(strip("http://127.0.0.1:7867/v1/chat/completions"))
+        self.assertIsNone(strip("http://127.0.0.1:7867/panel/api/overview"))
+        # 路径穿越 → 不剥
+        self.assertIsNone(strip("http://127.0.0.1:7867/v1/images/..%2f..%2fetc"))
+        self.assertIsNone(strip("http://127.0.0.1:7867/v1/images/....png"))
+        # 非 http(s) / 不是 URL → 不剥
+        self.assertIsNone(strip("file:///etc/passwd"))
+        self.assertIsNone(strip("/v1/images/relative.png"))
+
+    def test_media_download_allowed_covers_images_but_not_arbitrary_paths(self):
+        """直链白名单要收图片产物，但不能变成通配。
+
+        直链是**免鉴权**下载入口（浏览器 <img> 不带 Key），白名单一旦放宽成
+        任意路径，整个网关就成了无鉴权代理。
+        """
+        scope = self.ns
+        allowed = scope["_media_download_allowed"]
+        sig = scope["_media_link_signature"]
+        expires = str(int(time.time()) + 600)
+
+        def signed(path):
+            sep = "&" if "?" in path else "?"
+            return "%s%sgw_exp=%s&gw_sig=%s" % (path, sep, expires, sig(path, expires))
+
+        # 视频与图片都放行
+        self.assertTrue(allowed(signed("/v1/videos/abc/content?t=1")))
+        self.assertTrue(allowed(signed("/v1/images/19aa3c.png")))
+        # 未签名 / 签名错 → 拒绝
+        self.assertFalse(allowed("/v1/images/19aa3c.png"))
+        self.assertFalse(allowed("/v1/images/19aa3c.png?gw_exp=%s&gw_sig=deadbeef" % expires))
+        # 过期 → 拒绝
+        past = str(int(time.time()) - 10)
+        self.assertFalse(allowed("%s?gw_exp=%s&gw_sig=%s"
+                                 % ("/v1/images/a.png", past,
+                                    sig("/v1/images/a.png", past))))
+        # 白名单外的路径（即使签名正确）→ 拒绝
+        for bad in ("/v1/chat/completions", "/panel/api/overview", "/v1/models",
+                    "/v1/images/", "/v1/images/a/b.png", "/v1/images/../etc/passwd"):
+            self.assertFalse(allowed(signed(bad)), bad)
+
+    def test_abs_media_url_rewrites_engine_image_url_to_gateway_link(self):
+        """生图响应里的内网绝对地址要重写成网关直链，公网客户端才打得开。"""
+        self.ns["CONFIG"] = {"listen_port": 8787}
+        self.ns["_upstream_by_name"] = lambda name: {
+            "name": "raccoon", "base_url": "http://127.0.0.1:8799",
+            "media_base_url": "http://127.0.0.1:7867",
+        }
+        obj = object.__new__(self.ns["Handler"])
+        obj.headers = {"Host": "hub.example.com", "X-Forwarded-Proto": "https"}
+        out = obj._abs_media_url("http://127.0.0.1:7867/v1/images/abc123.png")
+        self.assertTrue(out.startswith("https://hub.example.com/v1/images/abc123.png?"), out)
+        self.assertIn("gw_exp=", out)
+        self.assertIn("gw_sig=", out)
+        # 外部域名原样返回（不能变成可代理链接）
+        ext = "https://cdn.third.party/img.png"
+        self.assertEqual(obj._abs_media_url(ext), ext)
+        # 视频那条老路径不受影响
+        vid = obj._abs_media_url("/v1/videos/a/content?t=1")
+        self.assertTrue(vid.startswith("https://hub.example.com/v1/videos/a/content?t=1&gw_exp="))
 
 if __name__ == '__main__':
     unittest.main()
