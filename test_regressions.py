@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -52,7 +53,8 @@ def isolated(path, names, extra=None):
     if missing:
         raise AssertionError(
             "%s missing symbols: %s" % (Path(path).name, sorted(missing)))
-    scope = dict(json=json, re=re, secrets=secrets, time=time, BaseHTTPRequestHandler=BaseHTTPRequestHandler,
+    scope = dict(json=json, re=re, os=os, subprocess=subprocess, secrets=secrets, time=time,
+                 BaseHTTPRequestHandler=BaseHTTPRequestHandler,
                  HTTPException=HTTPException, CONFIG={}, log=lambda *_: None)
     scope.update(extra or {})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
@@ -98,6 +100,7 @@ class GatewayTests(unittest.TestCase):
             "_row_multiplier", "normalize_wb", "normalize_qoder", "_wb_account_realms",
             "_wb_pool_fetch", "_wb_dual_prefer", "normalize_raccoon", "_shanghai_today",
             "_raccoon_checkin_result", "_iso_epoch", "_codearts_usage_rows",
+            "_checkin_command", "_run_checkin_command",
             "_merge_codearts_usage", "_read_codearts_usage", "normalize_trae",
             "_disabled_platforms", "platform_enabled", "active_upstreams", "_upstream_by_name",
             "_launch_spec", "_raccoon_billing_rows", "_read_raccoon_billing_links",
@@ -120,6 +123,7 @@ class GatewayTests(unittest.TestCase):
             "_api_key_model_allowed", "_api_key_path_allowed", "_api_key_parse_limits",
             "_api_key_new_record", "_usage_from_payload", "_merge_usage"},
             {"QWEN_WALLET_HISTORY": "", "RACCOON_WALLET_HISTORY": "",
+             "CHECKIN_RESULT_PREFIX": constant(ROOT / "router.py", "CHECKIN_RESULT_PREFIX"),
              "TRAE_WALLET_HISTORY": "", "TRAE_SPEND_HISTORY": "",
              "RACCOON_BILLING_LINKS": "",
              "API_KEYS_FILE": "", "API_KEY_USAGE_FILE": "", "API_KEY_USAGE_LOG": "",
@@ -1055,6 +1059,11 @@ class GatewayTests(unittest.TestCase):
         })
         self.assertTrue(skipped.get('skipped'))
         self.assertIn('2 个未绑可信设备', skipped.get('msg', ''))
+        # 浏览器领取脚本的跳过原因是 claimed（今日已领），不能继续沿用
+        # 「未绑设备」的文案——那会让每天的日志都像出了故障。
+        claimed = conv({'ok': 0, 'failed': 0, 'skipped': 2,
+                        'details': ['小浣熊 8061923: claimed', '小浣熊 8062795: claimed']})
+        self.assertIn('2 个今日已领取', claimed.get('msg', ''))
         self.assertTrue(self.ns['_action_status'](skipped)['ok'])
         auto_scope = isolated(ROOT / "router.py", {"_automation_summary"})
         summary = auto_scope["_automation_summary"]({"ok": True, "result": skipped})
@@ -1090,6 +1099,79 @@ class GatewayTests(unittest.TestCase):
             self.assertFalse(self.ns['_action_status'](result)['ok'])
         zero = conv({'ok': 0, 'failed': 0, 'skipped': 0})
         self.assertEqual(zero, {'results': [], 'details': [], 'job': 'checkin'})
+
+    def test_checkin_command_config_normalization(self):
+        """checkin.command 只认非空字符串列表；单个字符串归一成一项。
+
+        小浣熊的滑块领取没法在引擎里做（captcha_param 只能由真浏览器产生），
+        签到改成外部进程后，配置形状错（空列表、非字符串、缺命令）必须
+        安静回落到引擎签到，而不是拉起一个必定失败的进程。
+        """
+        scope = isolated(ROOT / "router.py", {"_checkin_command"})
+        cmd = scope["_checkin_command"]
+        self.assertIsNone(cmd(None))
+        self.assertIsNone(cmd({}))
+        self.assertIsNone(cmd({"checkin": "node x.mjs"}))
+        self.assertIsNone(cmd({"checkin": {}}))
+        self.assertIsNone(cmd({"checkin": {"command": []}}))
+        self.assertIsNone(cmd({"checkin": {"command": ["node", ""]}}))
+        self.assertIsNone(cmd({"checkin": {"command": ["node", 1]}}))
+        single = cmd({"checkin": {"command": "node x.mjs"}})
+        self.assertEqual(single, {"command": ["node x.mjs"]})
+        spec = {"command": ["node", "x.mjs"], "cwd": "d", "env": {"A": "1"}}
+        self.assertEqual(cmd({"checkin": spec}), spec)
+        # 返回的是副本：调用方改了 command 不会污染 CONFIG。
+        got = cmd({"checkin": spec})
+        got["command"].append("y")
+        self.assertEqual(spec["command"], ["node", "x.mjs"])
+
+    def test_run_checkin_command_parses_result_json(self):
+        """外部签到脚本的 RESULT_JSON 契约：解析计数与逐账号明细。"""
+        import subprocess
+        import sys
+        scope = isolated(ROOT / "router.py",
+                         {"_checkin_command", "_run_checkin_command"},
+                         extra={"os": os, "subprocess": subprocess,
+                                "CHECKIN_RESULT_PREFIX": constant(ROOT / "router.py",
+                                                                  "CHECKIN_RESULT_PREFIX")})
+        run = scope["_run_checkin_command"]
+        payload = ('{"ok":2,"failed":1,"skipped":3,'
+                   '"accounts":[{"label":"小浣熊 8061923","status":"ok +300"},'
+                   '{"label":"小浣熊 8062795","status":"skip"}]}')
+        script = (f"import sys; print('log line'); "
+                  f"print('RESULT_JSON ' + {payload!r}); sys.exit(1)")
+        up = {"checkin": {"command": [sys.executable, "-c", script]}}
+        out = run(up, 30)
+        self.assertEqual((out["ok"], out["failed"], out["skipped"]), (2, 1, 3))
+        self.assertEqual(out["details"],
+                         ["小浣熊 8061923: ok +300", "小浣熊 8062795: skip"])
+        # 进 Raccoon 的 JobResult 归一化后必须能被 _action_status 判成部分成功。
+        scope2 = isolated(ROOT / "router.py", {"_raccoon_checkin_result", "_action_status"})
+        status = scope2["_action_status"](scope2["_raccoon_checkin_result"](out))
+        self.assertFalse(status["ok"])
+        self.assertTrue(status["partial"])
+
+    def test_run_checkin_command_failure_modes(self):
+        """启动失败/无 RESULT_JSON/超时都要转成显式错误，不能静默当成功。"""
+        import subprocess
+        import sys
+        scope = isolated(ROOT / "router.py",
+                         {"_checkin_command", "_run_checkin_command"},
+                         extra={"os": os, "subprocess": subprocess,
+                                "CHECKIN_RESULT_PREFIX": constant(ROOT / "router.py",
+                                                                  "CHECKIN_RESULT_PREFIX")})
+        run = scope["_run_checkin_command"]
+        self.assertIsNone(run({}, 5))
+        bad = run({"checkin": {"command": [sys.executable, "-c", "print('no json here')"]}}, 30)
+        self.assertFalse(bad["ok"])
+        self.assertIn("RESULT_JSON", bad["error"])
+        broken = run({"checkin": {"command": ["definitely-not-a-real-binary-xyz"]}}, 30)
+        self.assertFalse(broken["ok"])
+        self.assertIn("启动失败", broken["error"])
+        slow = run({"checkin": {"command": [sys.executable, "-c",
+                                            "import time; time.sleep(5)"]}}, 0.3)
+        self.assertTrue(slow.get("unknown"))
+        self.assertIn("未知", slow["error"])
 
     def test_raccoon_checkin_reports_missing_results(self):
         import urllib.error
@@ -1690,7 +1772,10 @@ class GatewayTests(unittest.TestCase):
                            encoding="utf-8")
             up = {"launch": {"command": ["xhx2api.exe", "-config", str(cfg)],
                              "cwd": str(tmp)}}
-            scope = isolated(ROOT / "router.py", {"_raccoon_archive_dir"},
+            # 推导目录得真实存在才走推导分支；不存在时才会回落到 media 一侧。
+            (tmp / "data" / "requests").mkdir(parents=True)
+            scope = isolated(ROOT / "router.py",
+                             {"_raccoon_archive_dir", "_raccoon_media_archive_dir"},
                              {"os": os, "json": json})
             self.assertEqual(scope["_raccoon_archive_dir"](up),
                              str(tmp / "data" / "requests"))
@@ -1701,7 +1786,109 @@ class GatewayTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_raccoon_archive_events_reads_newest_successful_rows(self):
+    def test_raccoon_archive_dir_falls_back_to_media_side(self):
+        """双引擎：base_url 是 FRA、归档在 xhx2api 侧时不能推出空目录。
+
+        launch.command 是 .bat 字符串（清单式 -config 推导不出来），cwd 指向
+        FRA 目录，于是推导出的 .../free-riding-agent/data/requests 不存在。
+        必须回落到 media 一侧，否则单价样本全被清零、行情器显示「样本不足」。
+        """
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            fra_cwd = tmp / "fra"
+            media_cwd = tmp / "xhx2api"
+            fra_cwd.mkdir()
+            (media_cwd / "data" / "requests").mkdir(parents=True)
+            scope = isolated(ROOT / "router.py",
+                             {"_raccoon_archive_dir", "_raccoon_media_archive_dir"},
+                             {"os": os, "json": json})
+            up = {"launch": {"command": str(fra_cwd / "run.bat"), "cwd": str(fra_cwd)},
+                  "media_cwd": str(media_cwd)}
+            self.assertEqual(scope["_raccoon_archive_dir"](up),
+                             str(media_cwd / "data" / "requests"))
+            # 显式 media_request_archive 优先于推导
+            self.assertEqual(
+                scope["_raccoon_archive_dir"](dict(up, media_request_archive=str(tmp / "x"))),
+                str(tmp / "x") if (tmp / "x").is_dir() else str(media_cwd / "data" / "requests"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_raccoon_snapshot_rates_from_daily_credit_and_logs(self):
+        """FRA 双引擎下 matched_bill 永远为空，单价改由余额快照差分得到。
+
+        规则：只用「当天积分净减少」的账号；余额上涨（签到/充值）的账号排除；
+        多模型账号无法拆分积分，排除；分母只取快照窗口内的请求。
+        """
+        import datetime as _dt
+        tmp = Path(tempfile.mkdtemp())
+        try:
+            data = tmp / "data"
+            data.mkdir()
+            (data / "credit-daily-2026-12-08.json").write_text(json.dumps({
+                "version": 2, "day": "2026-12-08",
+                "snapshots": {"xiaohuanxiong": {
+                    # 正常扣费：1000 → 900，花 100 点，窗口内 1M token
+                    "acc-spent": {"first": 1000, "latest": 900,
+                                  "firstAt": "2026-12-08T01:00:00.000Z",
+                                  "latestAt": "2026-12-08T09:00:00.000Z"},
+                    # 签到入账：余额上涨，必须排除
+                    "acc-checkin": {"first": 500, "latest": 800,
+                                    "firstAt": "2026-12-08T01:00:00.000Z",
+                                    "latestAt": "2026-12-08T09:00:00.000Z"},
+                    # 多模型账号：积分无法在模型间拆分，必须排除
+                    "acc-mixed": {"first": 1000, "latest": 900,
+                                  "firstAt": "2026-12-08T01:00:00.000Z",
+                                  "latestAt": "2026-12-08T09:00:00.000Z"},
+                }},
+                "tokens": {}}, ensure_ascii=False), encoding="utf-8")
+            logs = []
+            for ts, acc, model, prompt in (
+                    ("2026-12-08T02:00:00.000Z", "acc-spent", "sn-qwen4-max", 400000),
+                    ("2026-12-08T03:00:00.000Z", "acc-spent", "sn-qwen4-max", 400000),
+                    ("2026-12-08T04:00:00.000Z", "acc-spent", "sn-qwen4-max", 200000),
+                    # 窗口外（latestAt 之后）：不能进分母
+                    ("2026-12-08T12:00:00.000Z", "acc-spent", "sn-qwen4-max", 5000000),
+                    ("2026-12-08T02:00:00.000Z", "acc-checkin", "sn-kimi-k3-1-pro", 1000000),
+                    ("2026-12-08T02:00:00.000Z", "acc-mixed", "sn-qwen4-max", 500000),
+                    ("2026-12-08T03:00:00.000Z", "acc-mixed", "sn-kimi-k3-1-pro", 500000)):
+                logs.append(json.dumps({
+                    "ts": ts, "accountId": acc, "model": model, "status": 200,
+                    "promptTokens": prompt, "completionTokens": 0}))
+            (data / "request-log-2026-12-08.jsonl").write_text(
+                "\n".join(logs) + "\n", encoding="utf-8")
+            scope = isolated(
+                ROOT / "router.py",
+                {"_raccoon_snapshot_rates", "_raccoon_credit_daily_dir",
+                 "_raccoon_log_account_models", "_msg_tokens", "_known_num", "_iso_epoch"},
+                {"os": os, "json": json, "datetime": _dt.datetime})
+            rates = scope["_raccoon_snapshot_rates"]({"data_dir": str(data)})
+            self.assertIn("sn-qwen4-max", rates)
+            slot = rates["sn-qwen4-max"]
+            # 100 点 ÷ 窗口内 1,000,000 token = 100 分/Mtok
+            self.assertAlmostEqual(slot["rate"], 100.0, places=6)
+            self.assertEqual(slot["accounts"], 1)
+            self.assertEqual(slot["tokens"], 1_000_000)
+            # 签到账号与多模型账号都不应贡献单价
+            self.assertNotIn("sn-kimi-k3-1-pro", rates)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_fra_logs_carry_link_key_but_no_fake_request_id(self):
+        """FRA 日志没有上游请求 id；翻译层必须给本地关联键，且不得伪造 id。"""
+        scope = isolated(ROOT / "router.py", {"_fra_logs_to_requests"}, {})
+        out = scope["_fra_logs_to_requests"]({"data": {"logs": [{
+            "ts": "2026-12-09T14:54:14.898Z", "accountId": "acct-a",
+            "model": "sn-qwen4-max", "status": 200,
+            "promptTokens": 100, "completionTokens": 10, "cachedTokens": 0,
+            "cachedReported": True}]}})["requests"]
+        self.assertEqual(len(out), 1)
+        row = out[0]
+        self.assertEqual(row["id"], "")
+        self.assertTrue(row["link_key"].startswith("fra-"))
+        self.assertIn("acct-a", row["link_key"])
+        self.assertIn("sn-qwen4-max", row["link_key"])
+
+
         tmp = Path(tempfile.mkdtemp())
         try:
             older = tmp / "requests-2026-12-01.jsonl"

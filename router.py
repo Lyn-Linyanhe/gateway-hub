@@ -1264,12 +1264,15 @@ def _automation_checkin(name):
     path, auth_kind = _checkin_spec(name, up)
     if not path:
         return {"ok": False, "error": "没有签到接口"}
-    try:
-        result = engine_request(up, "POST", path, {}, auth=auth_kind,
-                                timeout=_checkin_timeout(name))
-    except Exception:
-        # A timed-out check-in might have completed upstream; don't enable retries.
-        return {"unknown": True, "error": "签到结果未知，请刷新账号状态确认"}
+    # 有 checkin.command 的平台（小浣熊要过滑块）走外部进程，不再打引擎。
+    result = _run_checkin_command(up, _checkin_timeout(name))
+    if result is None:
+        try:
+            result = engine_request(up, "POST", path, {}, auth=auth_kind,
+                                    timeout=_checkin_timeout(name))
+        except Exception:
+            # A timed-out check-in might have completed upstream; don't enable retries.
+            return {"unknown": True, "error": "签到结果未知，请刷新账号状态确认"}
     if name == "raccoon":
         result = _raccoon_checkin_result(result)
     if name == "workbuddy":
@@ -3258,7 +3261,17 @@ def _fra_logs_to_requests(resp):
     for r in rows:
         if not isinstance(r, dict):
             continue
+        # 关联键：FRA 没有上游请求 id，用 ts+accountId+model 合成。毫秒时间戳
+        # 保证同一账号同一模型的连续请求不会撞键；它是「本地关联 id」，
+        # 绝不写成上游的 request id（前缀 fra-）。
+        link_key = ""
+        ts = str(r.get("ts") or "")
+        if ts:
+            link_key = "fra-%s|%s|%s" % (ts, str(r.get("accountId") or ""),
+                                         str(r.get("model") or ""))
         out.append({
+            "id": "",
+            "link_key": link_key,
             "time": r.get("ts"),
             "uid": str(r.get("accountId") or ""),
             "model": r.get("model"),
@@ -5030,7 +5043,36 @@ def _raccoon_archive_dir(up):
     if not state_file:
         return ""
     state_file = os.path.normpath(state_file)
-    return os.path.normpath(os.path.join(os.path.dirname(state_file), "requests"))
+    derived = os.path.normpath(os.path.join(os.path.dirname(state_file), "requests"))
+    if os.path.isdir(derived):
+        return derived
+    # 双引擎下 base_url 是 FRA、归档却在 xhx2api 那边：launch.command 是 .bat
+    # 字符串（清单式 -config 推导不出来），cwd 又指向 FRA 目录，推导出的
+    # .../free-riding-agent/data/requests 并不存在。此时回落到 media_base_url
+    # 那一侧的默认归档位，否则单价样本会被整体清零、所有模型显示「样本不足」。
+    return _raccoon_media_archive_dir(up) or derived
+
+
+def _raccoon_media_archive_dir(up):
+    """双引擎下生图/旧引擎一侧的归档目录（media_base_url 对应的引擎 data/requests）。
+
+    只为「派生目录不存在」时兜底；显式配置与可推导的 launch 仍然优先。
+    """
+    candidates = []
+    for value in (up.get("media_request_archive"),):
+        text = str(value or "").strip()
+        if text:
+            candidates.append(text)
+    launch = up.get("launch") if isinstance(up.get("launch"), dict) else {}
+    for value in (up.get("media_cwd"), launch.get("media_cwd")):
+        text = str(value or "").strip()
+        if text:
+            candidates.append(os.path.join(text, "data", "requests"))
+    for path in candidates:
+        path = os.path.normpath(path)
+        if os.path.isdir(path):
+            return path
+    return ""
 
 
 def _raccoon_archive_events(up, limit=1000):
@@ -5273,6 +5315,208 @@ def _raccoon_billing_rows(up, limit=200):
     return rows
 
 
+def _raccoon_credit_daily_dir(up):
+    """FRA 的按日积分快照目录（credit-daily-YYYY-MM-DD.json 所在处）。
+
+    双引擎下 FRA 用 FREELOAD_GATEWAY_HOME 指向自己的 data/；显式配置
+    `data_dir` 优先，其次 launch.cwd + data。
+    """
+    explicit = str(up.get("data_dir") or "").strip()
+    if explicit:
+        return os.path.normpath(explicit)
+    launch = up.get("launch") if isinstance(up.get("launch"), dict) else {}
+    cwd = str(launch.get("cwd") or "").strip()
+    if not cwd:
+        return ""
+    return os.path.normpath(os.path.join(cwd, "data"))
+
+
+def _raccoon_snapshot_rates(up, days=7):
+    """用 FRA 的按日积分快照算「Σ实扣 ÷ Σtoken」，按账号按模型摊。
+
+    ── 为什么需要这条备用口径 ─────────────────────────────────────────
+    FRA 的请求日志只有 token，没有逐请求扣费，于是 `matched_bill` 在双引擎下
+    **永远配不上**，所有模型恒为「样本不足」。但 FRA 自己会把每个账号当天的
+    「首次/最新余额」落进 credit-daily-*.json —— 同一天内 `first - latest`
+    就是该账号当天的真实净扣费（单位：积分）。
+
+    ── 必须按账号算，且必须排除余额上涨的账号 ──────────────────────────
+    FRA 的 credit-stats 按 family 汇总，实测本机直接失效：某账号签到 +300、
+    另一账号扣费，family 级差分把两者相抵。更关键的是**入账会掩盖扣费** ——
+    本机实测 acct-236f7a209e 当天花了积分，余额反而 +262（签到 +300 盖过了
+    38 的真实扣费）。所以净上涨的账号一律不进分母：拿它的 token 除以一个
+    被签到污染的数字，会把单价算低、余量预测虚高。
+
+    返回 {model: {"rate": 分/Mtok, "samples": n, "tokens": n, "accounts": n}}。
+    只有「账号内单一模型」才摊到模型；一个账号当天跑了多个模型时，模型级
+    摊分不可靠，只在样本量足够时按 token 占比摊（此处保守：不摊）。
+    """
+    folder = _raccoon_credit_daily_dir(up)
+    if not folder:
+        return {}
+    try:
+        names = sorted(n for n in os.listdir(folder)
+                       if n.startswith("credit-daily-") and n.endswith(".json"))
+    except OSError:
+        return {}
+    names = names[-int(days):]
+    # accountId → day → {"spent": 积分, "models": {model: tokens}}
+    per_day = []
+    for name in names:
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                day = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(day, dict):
+            continue
+        snaps = (day.get("snapshots") or {}).get("xiaohuanxiong") or {}
+        if not isinstance(snaps, dict):
+            continue
+        row = {}
+        for account, snap in snaps.items():
+            if not isinstance(snap, dict):
+                continue
+            first = _known_num(snap.get("first"))
+            latest = _known_num(snap.get("latest"))
+            if first is None or latest is None:
+                continue
+            row[str(account)] = {
+                "spent": first - latest,
+                # 快照窗口：积分差只覆盖 [firstAt, latestAt] 之间的请求。
+                # 不按窗口过滤就会把窗口外的 token 也算进分母 —— 本机实测
+                # 余额差窗口是 09:31→15:02，而日志里还有窗口外的请求，
+                # 直接把账号 A 的 token 高估一倍、单价被算低一半。
+                "from": _iso_epoch(snap.get("firstAt")),
+                "to": _iso_epoch(snap.get("latestAt")),
+            }
+        per_day.append((str(day.get("day") or ""), row))
+    if not per_day:
+        return {}
+
+    # 每个账号在每个窗口内的模型 token 分布，来自 FRA 请求日志。
+    log_models = _raccoon_log_account_models(up, days)
+    acc_credit = {}
+    acc_tokens = {}
+    acc_models = {}
+    for day, row in per_day:
+        for account, info in row.items():
+            spent = info.get("spent") or 0
+            if spent <= 0:
+                # 余额上涨（签到/充值）或持平：这天的积分差不是净扣费，
+                # 拿它的 token 去除会把单价算低。
+                continue
+            entries = (log_models.get(day) or {}).get(account) or []
+            start = info.get("from") or 0.0
+            end = info.get("to") or 0.0
+            # 只取快照窗口内的请求：积分差只对应这段时间的消耗。
+            windowed = [e for e in entries
+                        if (not start or e["at"] >= start - 1)
+                        and (not end or e["at"] <= end + 1)]
+            tokens_by_model = {}
+            for e in windowed:
+                tokens_by_model[e["model"]] = (
+                    tokens_by_model.get(e["model"], 0.0) + e["tokens"])
+            total = sum(tokens_by_model.values())
+            if total <= 0:
+                continue
+            acc_credit[account] = acc_credit.get(account, 0.0) + spent
+            acc_tokens[account] = acc_tokens.get(account, 0.0) + total
+            bucket = acc_models.setdefault(account, {})
+            for model, value in tokens_by_model.items():
+                bucket[model] = bucket.get(model, 0.0) + value
+    out = {}
+    for account, credit in acc_credit.items():
+        tokens = acc_tokens.get(account) or 0
+        models = acc_models.get(account) or {}
+        if credit <= 0 or tokens < 500 or not models:
+            continue
+        # 单模型账号：整笔积分直接归这个模型。
+        # 多模型账号：只有一个模型占 ≥98% token 时才按它算（那 2% 的
+        # 残余不足以把单价带偏）；否则积分无法在模型间拆分，宁可不算。
+        if len(models) == 1:
+            model, model_tokens = next(iter(models.items()))
+        else:
+            top_model, top_tokens = max(models.items(), key=lambda kv: kv[1])
+            if top_tokens < tokens * 0.98:
+                continue
+            model, model_tokens = top_model, tokens
+        if model_tokens < 500:
+            continue
+        slot = out.setdefault(model, {"credit": 0.0, "tokens": 0.0})
+        slot["credit"] += credit
+        slot["tokens"] += model_tokens
+        slot["accounts"] = slot.get("accounts", 0) + 1
+    return {
+        model: {
+            "rate": slot["credit"] / slot["tokens"] * 1_000_000,
+            "tokens": slot["tokens"],
+            "accounts": slot.get("accounts", 0),
+        }
+        for model, slot in out.items()
+        if slot["tokens"] >= 500
+    }
+
+
+def _raccoon_log_account_models(up, days=7):
+    """FRA 请求日志 → {day: {accountId: [{at, model, tokens}, ...]}}。
+
+    保留逐条时间戳（而不是先按模型求和），因为积分快照只覆盖一个时间窗口，
+    分母必须按窗口筛选；先求和就再也切不出来了。
+
+    只读 data/request-log-YYYY-MM-DD.jsonl，不碰引擎内存缓冲：估值要的是
+    可复现的历史，不是「这次查询时还没被冲掉」的那部分。
+    """
+    folder = _raccoon_credit_daily_dir(up)
+    if not folder:
+        return {}
+    try:
+        names = sorted(n for n in os.listdir(folder)
+                       if n.startswith("request-log-") and n.endswith(".jsonl"))
+    except OSError:
+        return {}
+    names = names[-int(days):]
+    out = {}
+    for name in names:
+        day_key = name[len("request-log-"):-len(".jsonl")]
+        path = os.path.join(folder, name)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = handle.readlines()
+        except OSError:
+            continue
+        rows = out.setdefault(day_key, {})
+        for line in lines:
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict) or row.get("status") != 200:
+                continue
+            account = str(row.get("accountId") or "")
+            model = str(row.get("model") or "")
+            if not account or not model:
+                continue
+            tokens = (_msg_tokens(row.get("promptTokens"))
+                      + _msg_tokens(row.get("completionTokens")))
+            if tokens <= 0:
+                continue
+            rows.setdefault(account, []).append({
+                "at": _iso_epoch(row.get("ts")),
+                "model": model,
+                "tokens": tokens,
+            })
+    return out
+
+
+def _msg_tokens(value):
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _estimate_rows(up):
     """各平台最近的用量行（每引擎最多 1000 条；wb 双区合并）。"""
     name = up["name"]
@@ -5307,6 +5551,12 @@ def _estimate_rows(up):
             if not isinstance(e, dict) or e.get("status") not in (None, 200):
                 continue
             event_id = str(e.get("id") or "")
+            # FRA 日志没有上游请求 id（只有 ts/accountId/model/token），
+            # 不补键的话账单永远配不上、样本恒为 0。这里用
+            # 「时间戳+账号+模型」合成一个关联键：它不是上游 id，
+            # 只用于同一批事件内的去重与账单配对，所以加 fra- 前缀以示区别。
+            if not event_id and e.get("link_key"):
+                event_id = str(e.get("link_key"))
             if event_id and event_id in seen_ids:
                 continue
             if event_id:
@@ -5756,11 +6006,15 @@ ESTIMATE_EXCLUDED = set()
 
 def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
                           now=None, catalog=None, qwen_anchor=None,
-                          raccoon_seen=None, realm=None, dominant=None):
+                          raccoon_seen=None, realm=None, dominant=None,
+                          raccoon_snapshot=None):
     """单个模型（或双区模型的单区）的单价与余量估算。
 
     抽成独立函数是因为双区同名模型要按区各算一份：同一个 id 在国内和国际
     是两个出口，单价、余额、限免状态都可能不同。
+
+    `raccoon_snapshot` 是 FRA 余额快照差分算出的模型单价（matched_bill
+    在双引擎下不可用时的替代口径），形如 {rate, tokens, accounts}。
     """
     now = float(now if now is not None else time.time())
     raccoon_seen = raccoon_seen or {}
@@ -5783,7 +6037,21 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
     sample_tokens = 0
     sample_hours = None
     note = "样本不足，暂不估算"
-    if name == "raccoon" and raccoon_seen.get(public):
+    snapshot = raccoon_snapshot if isinstance(raccoon_snapshot, dict) else {}
+    if name == "raccoon" and snapshot.get("rate"):
+        # 双引擎替代口径：FRA 不记逐请求积分，改用它自己的每日余额快照差分。
+        # 只在「同一账号当天只跑这一个模型」时才摊到模型；多模型账号已在
+        # _raccoon_snapshot_rates 里排除，不会走到这里。
+        # 这条必须排在 raccoon_seen 说明之前：FRA 下请求永远存在、但永远
+        # 配不上账单，先判 seen 会把这个可用的实测单价挡掉。
+        rate = snapshot["rate"]
+        source = "snapshot_delta"
+        samples = snapshot.get("accounts") or 0
+        sample_tokens = int(snapshot.get("tokens") or 0)
+        sample_hours = mhours
+        note = ("按 FRA 每日余额快照差分：Σ实扣 ÷ Σtoken；"
+                "仅计当天只跑这一个模型的账号，余额上涨（签到/充值）的账号已排除")
+    elif name == "raccoon" and raccoon_seen.get(public):
         # 有请求但没配上账单：账单按账号只取最近 200 条，模型近期没被
         # 调用时两者时间窗不重叠。如实说明，别让人以为是引擎坏了。
         note = ("有 %d 条请求但未配上账单（账单只取最近 200 条，"
@@ -6114,6 +6382,7 @@ def estimate_snapshot(force=False):
             rows = []
             item["usage_error"] = type(exc).__name__
         raccoon_seen = {}
+        raccoon_snapshot = {}
         if name == "raccoon":
             # 过滤前先记下每个模型「有请求但没配上账单」的数量，供模型行
             # 说明用；过滤后只剩可计价样本。
@@ -6122,6 +6391,17 @@ def estimate_snapshot(force=False):
                 raccoon_seen[model] = raccoon_seen.get(model, 0) + 1
             rows = [r for r in rows if r.get("credit_source") == "matched_bill"
                     and r.get("credit") is not None]
+            # 双引擎（FRA）下 matched_bill 永远为空：FRA 日志只有 token、没有
+            # 逐请求积分。此时用 FRA 自己的按日积分快照做差分，得到同口径的
+            # 「Σ实扣 ÷ Σtoken」——这是实测值，不是官方倍率推算。
+            snapshot_fn = globals().get("_raccoon_snapshot_rates")
+            if callable(snapshot_fn):
+                try:
+                    raccoon_snapshot = snapshot_fn(up) or {}
+                except Exception as exc:
+                    log("raccoon estimate: snapshot rate failed: %s: %s"
+                        % (type(exc).__name__, exc))
+                    raccoon_snapshot = {}
 
         # 平台级实测均价：单模型样本不足时的回退，也是千问的对照值。
         if name == "qwenwork":
@@ -6302,7 +6582,8 @@ def estimate_snapshot(force=False):
                     name, public, label, vrows, vbalance, vscope,
                     now=now, catalog=catalog, qwen_anchor=qwen_anchor,
                     raccoon_seen=raccoon_seen, realm=vrealm,
-                    dominant=trae_dominant)
+                    dominant=trae_dominant,
+                    raccoon_snapshot=raccoon_snapshot.get(public))
                 # 官方 API 对比：用同一批请求的真实 token 结构算倍率。
                 if name != "trae":
                     mpaid_rows, _free = _split_free_rows(vrows)
@@ -6449,6 +6730,78 @@ def _checkin_spec(name, up=None):
     return CHECKIN_PATHS.get(name, (None, None))
 
 
+#: 外部签到进程的输出契约：stdout 里单独一行，前缀之后是 JSON
+#: {"ok":n,"failed":n,"skipped":n,"accounts":[{"label":..,"status":..}]}
+CHECKIN_RESULT_PREFIX = "RESULT_JSON "
+
+
+def _checkin_command(up):
+    """上游配置里可选的 `checkin.command`：签到交给外部进程执行。
+
+    小浣熊 2026-12 起每日积分要过阿里云滑块验证码，引擎拿不到 captcha_param
+    （匿名/脚本流量一律判 F001），只能在真实登录态的浏览器里拖滑块。这类
+    动作塞不进引擎，由网关拉起 `devtools/daily-claim.mjs` 完成。
+
+    配置形状（config.json 的上游对象里）：
+        "checkin": {"command": ["node", "devtools/daily-claim.mjs"],
+                    "cwd": "<脚本所在目录>", "env": {"KEY": "VALUE"}}
+    """
+    spec = up.get("checkin") if isinstance(up, dict) else None
+    if not isinstance(spec, dict):
+        return None
+    command = spec.get("command")
+    if isinstance(command, str):
+        command = [command]
+    if not isinstance(command, list) or not command:
+        return None
+    if not all(isinstance(part, str) and part for part in command):
+        return None
+    return {**spec, "command": list(command)}
+
+
+def _run_checkin_command(up, timeout):
+    """执行 checkin.command；未配置返回 None，调用方回落到引擎签到。"""
+    spec = _checkin_command(up)
+    if not spec:
+        return None
+    env = dict(os.environ)
+    extra = spec.get("env")
+    if isinstance(extra, dict):
+        env.update({str(k): str(v) for k, v in extra.items()})
+    try:
+        proc = subprocess.run(spec["command"], cwd=spec.get("cwd") or None, env=env,
+                              capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # 脚本可能已经完成了最后一次领取；重跑会再打一遍上游 → 只能报未知。
+        return {"unknown": True, "error": f"签到脚本超过 {timeout}s 未退出，结果未知"}
+    except Exception as exc:
+        return {"ok": False, "error": f"签到脚本启动失败：{type(exc).__name__}: {exc}"}
+    payload = None
+    for line in reversed((proc.stdout or "").splitlines()):
+        if line.startswith(CHECKIN_RESULT_PREFIX):
+            try:
+                payload = json.loads(line[len(CHECKIN_RESULT_PREFIX):])
+            except ValueError:
+                payload = None
+            break
+    if not isinstance(payload, dict):
+        tail = [ln for ln in ((proc.stderr or "").strip()
+                              or (proc.stdout or "").strip()).splitlines() if ln.strip()]
+        hint = " / ".join(tail[-3:])[:300]
+        return {"ok": False,
+                "error": "签到脚本没有输出 RESULT_JSON" + (f"：{hint}" if hint else "")}
+    ok, failed, skipped = (payload.get(key) for key in ("ok", "failed", "skipped"))
+    if any(type(value) is not int or value < 0 for value in (ok, failed, skipped)):
+        return {"ok": False, "error": "签到脚本 RESULT_JSON 的 ok/failed/skipped 计数无效"}
+    details = []
+    for row in payload.get("accounts") or []:
+        if isinstance(row, dict):
+            details.append(f"{row.get('label', '?')}: {row.get('status', '?')}")
+    return {"ok": ok, "failed": failed, "skipped": skipped,
+            "details": details, "job": "checkin"}
+
+
 def _raccoon_checkin_result(result):
     """xhx2api 的 JobResult（ok/failed/skipped 计数）→ 共享 results 行形状。
 
@@ -6479,9 +6832,11 @@ def _raccoon_checkin_result(result):
         reasons = []
         for tag, label in (("unbound", "未绑可信设备（需先补绑设备）"),
                            ("pending", "上游今日尚未发放"),
-                           ("ineligible", "无每日积分资格")):
+                           ("ineligible", "无每日积分资格"),
+                           ("claimed", "今日已领取")):
             matched = sum(1 for line in lines if f": {tag} " in line
-                          or f": {tag}—" in line or f": {tag} —" in line)
+                          or f": {tag}—" in line or f": {tag} —" in line
+                          or line.endswith(f": {tag}"))
             if matched:
                 reasons.append(f"{matched} 个{label}")
         out["msg"] = (f"跳过 {skipped} 个账号：" + "、".join(reasons)
@@ -7642,15 +7997,18 @@ class Handler(BaseHTTPRequestHandler):
         path, kind = spec
         # 小浣熊/码道要逐个账号领积分，可能跑几分钟；其余平台保持 15s 默认。
         timeout = _checkin_timeout(name)
-        try:
-            result = engine_request(up, "POST", path, {}, auth=kind, timeout=timeout)
-        except urllib.error.HTTPError as exc:
-            detail = _http_error_detail(exc, 300)
-            return self._send_json(502, {"ok": False, "platform": name,
-                                         "error": f"HTTP {exc.code}: {detail}"})
-        except Exception as exc:
-            return self._send_json(502, {"ok": False, "platform": name,
-                                         "error": f"{type(exc).__name__}: {exc}"})
+        # 配了 checkin.command 的平台（小浣熊滑块）走外部进程；None = 没配。
+        result = _run_checkin_command(up, timeout)
+        if result is None:
+            try:
+                result = engine_request(up, "POST", path, {}, auth=kind, timeout=timeout)
+            except urllib.error.HTTPError as exc:
+                detail = _http_error_detail(exc, 300)
+                return self._send_json(502, {"ok": False, "platform": name,
+                                             "error": f"HTTP {exc.code}: {detail}"})
+            except Exception as exc:
+                return self._send_json(502, {"ok": False, "platform": name,
+                                             "error": f"{type(exc).__name__}: {exc}"})
         if name == "raccoon":
             result = _raccoon_checkin_result(result)
         # wb 国际版没有每日签到：它的每日收益是活跃对话打卡（30-50 分），

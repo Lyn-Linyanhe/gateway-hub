@@ -17,6 +17,14 @@
 - 生图产物改走网关签名直链：xhx2api 的响应回的是它自己的内网地址（`http://127.0.0.1:7867/v1/images/...`），本机能下载，但经 Cloudflare 隧道进来的客户端拿到 `127.0.0.1` 必然打不开。`_abs_media_url` 现在把「指向媒体引擎或环回地址」的绝对 URL 剥成网关路径并签名，新增 `_media_image_get()` 把 `/v1/images/{name}` 代理到媒体引擎。外部域名一律不重写——否则等于开一个无鉴权的任意 URL 代理。只放行白名单内的文件名（视频 `/v1/videos/*/content` 与图片 `/v1/images/*` 两类具体形态），不跟随跳转。
 - 修一个直接链校验的 bug：`_media_download_allowed` 原来只按 `&gw_exp=` 切分，而路径没有查询串时生成的是 `?gw_exp=`，导致网关自己生成的图片直链自己拒绝。改成一条正则同时认两种分隔符。实测：生图返回网关直链、无 Key 可下载（757KB PNG）、篡改签名返回 401。
 
+### 小浣熊每日积分领取（滑块验证码）
+
+- 上游 2026-12-09 把每日积分改成「显式领取 + 阿里云验证码」：`setting_info` 的 `daily_point_claim.status=claimable` → `daily-claim/prepare` 拿 `claim_token` → `daily-claim` 带 `captcha_param`。匿名/脚本流量一律被判 `TRACELESS` → `F001`，只有**真实登录态 + 真实浏览器**能拿到滑块——不是拼图，就是「按住滑块拖到最右」；引擎里拿不到 `captcha_param`，所以引擎签到从此只会报「需要人机验证」。
+- 网关新增通用的 `checkin.command`：上游配置该项后，签到改由外部进程执行，`/api/checkin/{platform}` 与每日 09:00 自动化走同一条路；未配置时行为完全不变（仍打引擎）。进程 stdout 里一行 `RESULT_JSON {...}` 是契约，计数与逐账号明细转成引擎的 JobResult 形状；超时按「结果未知」处理，不自动重试（可能已经领过）。
+- free-riding-agent 侧新增 `devtools/daily-claim.mjs`：逐账号独立浏览器（同一浏览器连跑会在第 3 个号起偶发不渲染滑块）、账号 `access_token` 注入 cookie、点 `<button>` 元素领取（按坐标点会命中内层 SPAN，React onClick 不触发，表现为「点了没反应、零请求」）、人类化拖动（22–32 步 ease-out + 纵向抖动 + 末端微调），失败整轮重来。
+- 跳过原因说人话：脚本没看到「领取积分」按钮时回查 `office/v3/setting_info` 的 `daily_point_claim.status`，已领报 `claimed`；`_raccoon_checkin_result` 增加「今日已领取」归因，不再一律写「未绑定设备」。
+- 实测（5 个真实账号）：2026-12-09 全部领取成功，每号 +300、共 1500 分；其中 8329930 的 3000 分新人注册礼包同日到账。网关端点复测 5/5 `claimed`、`ok=true`，文案「跳过 5 个账号：5 个今日已领取」。
+
 ### 更换小浣熊引擎（xhx2api → free-riding-agent）
 
 - **背景**：xhx2api 上游自 2026-11-26 起 13 天零提交，作者已不维护这条线（其本人的其他仓库仍在更新）；同时实测出三个会在真实账号上产生副作用的缺陷。改为对话走 [free-riding-agent](https://github.com/ThedoRap/free-riding-agent)（仍在维护），生图留在 xhx2api。
