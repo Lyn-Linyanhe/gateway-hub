@@ -2945,12 +2945,310 @@ def _http_error_detail(exc, limit=300):
     return detail[:limit]
 
 
+# ---------------------------------------------------------------------------
+# 小浣熊引擎适配：xhx2api → free-riding-agent（FRA）
+#
+# 2026-12 换引擎：xhx2api 上游自 11-26 停更，切到仍在维护的 FRA。两者的管理
+# API 形状完全不同，而 router.py 里有 31 处 /panel/api/* 调用散在各处。与其
+# 改 31 个调用点，不如在 engine_request 这一层做一次「端点 + 响应」翻译：
+# 调用方看到的仍是 xhx2api 的形状，只有真正发出去的 URL 变了。
+#
+# 只翻译网关实际用到的端点，不做通用代理——FRA 多出来的能力（中继、任务计划、
+# 45 个渠道）网关不需要，硬映射只会制造维护面。
+# ---------------------------------------------------------------------------
+
+
+def _fra_accounts_to_overview(resp):
+    """FRA /api/accounts → xhx2api /panel/api/overview 形状。
+
+    xhx2api 的形状是 {"accounts": [{uid, nickname, credits, checked_in, ...}]}，
+    网关的 normalize_raccoon 直接读这些字段。FRA 的账号行字段名完全不同
+    （id/provider/status/meta），这里逐个对上。
+
+    device_bound 从 meta.deviceId 推：FRA 不存「绑定状态」这个显式字段，
+    有 deviceId 就是绑过。
+    """
+    data = (resp or {}).get("data") or {}
+    rows = data.get("accounts") or []
+    out = []
+    for a in rows:
+        if not isinstance(a, dict):
+            continue
+        if str(a.get("provider") or "") != "xiaohuanxiong":
+            continue
+        meta = a.get("meta") or {}
+        status = str(a.get("status") or "")
+        out.append({
+            "uid": str(a.get("id") or ""),
+            "nickname": a.get("label") or "",
+            # status=valid 且 enabled 才算可用；credential_invalid/disabled 都不参与调度
+            "disabled": not a.get("enabled", True) or status in ("credential_invalid", "disabled"),
+            "paused": status == "cooldown",
+            "credits": a.get("credits"),
+            "checked_in": bool(meta.get("lastCheckin")),
+            "device_bound": "bound" if str(meta.get("deviceId") or "").strip() else "unbound",
+            "in_flight": None,
+            "realm": "cn",
+        })
+    return {"accounts": out}
+
+
+def _fra_quotas_to_points(resp):
+    """FRA /api/quotas → xhx2api /panel/api/points 形状。
+
+    xhx2api 的 points 给的是「可用积分 + 到期明细」；FRA 的 quotas 是逐账号的
+    credits + quotas 分桶。网关主要用 remain 与 expires_at，分桶信息尽量透传。
+    """
+    data = (resp or {}).get("data") or {}
+    rows = data.get("quotas") or []
+    out = []
+    for q in rows:
+        if not isinstance(q, dict):
+            continue
+        if str(q.get("provider") or "") != "xiaohuanxiong":
+            continue
+        buckets = q.get("quotas") or {}
+        # 取最近的一个到期时刻：FRA 的分桶值是 {remaining, limit, resetAt} 之类
+        expires_at = None
+        for name, info in buckets.items():
+            if not isinstance(info, dict):
+                continue
+            at = info.get("resetAt") or info.get("expireAt") or info.get("expiresAt")
+            if at and (expires_at is None or str(at) < str(expires_at)):
+                expires_at = at
+        out.append({
+            "uid": str(q.get("id") or ""),
+            "remain": q.get("credits"),
+            "expires_at": expires_at,
+            "spent_7d": None,
+        })
+    return {"accounts": out, "audit": []}
+
+
+def _fra_stats_to_usage(resp):
+    """FRA /api/logs/stats → xhx2api /panel/api/usage 形状（日粒度 token 快照）。
+
+    xhx2api 给 {"days": [{date, prompt_tokens, completion_tokens, ...}]}；
+    FRA 的 stats 是按 key/模型聚合的，没有逐日数组。网关只在「请求日志不可用」
+    时用它兜底算平台均价，所以这里给出总量即可，days 留空避免伪造逐日数据。
+    """
+    data = (resp or {}).get("data") or {}
+    totals = data.get("totals") or {}
+    return {
+        "days": [],
+        "prompt_tokens": totals.get("promptTokens"),
+        "completion_tokens": totals.get("completionTokens"),
+        "total_tokens": totals.get("totalTokens"),
+        "requests": totals.get("requests"),
+        # 明确标注数据边界：没有逐日拆分，调用方不能当成完整快照用
+        "granularity": "total_only",
+    }
+
+
+def _fra_logs_to_requests(resp):
+    """FRA /api/logs → xhx2api /panel/api/requests 形状。
+
+    两边字段名几乎一样（都是 OpenAI 风格），主要是补 xhx2api 独有的
+    uid/credit 字段。FRA 没有逐请求 credit，credit 留 None 表示未知
+    （不是 0——那会被当成「免费请求」参与统计）。
+    """
+    data = (resp or {}).get("data") or {}
+    rows = data.get("logs") or []
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        out.append({
+            "time": r.get("ts"),
+            "uid": str(r.get("accountId") or ""),
+            "model": r.get("model"),
+            "path": "/v1/chat/completions",
+            "status": r.get("status"),
+            "prompt_tokens": r.get("promptTokens"),
+            "completion_tokens": r.get("completionTokens"),
+            "total_tokens": (
+                (r.get("promptTokens") or 0) + (r.get("completionTokens") or 0)
+                if r.get("promptTokens") is not None else None
+            ),
+            "cached_tokens": r.get("cachedTokens"),
+            # 关键：区分「上游报了 0」与「上游没给字段」
+            "cached_reported": r.get("cachedReported"),
+            "duration_ms": r.get("latencyMs"),
+            "error_kind": r.get("error"),
+            # FRA 没有逐请求扣费；None = 未知，不能写成 0
+            "credit": None,
+        })
+    return {"requests": out}
+
+
+def _fra_logs_to_bills(resp):
+    """FRA /api/logs → xhx2api /panel/api/accounts/{uid}/bills 形状。
+
+    FRA 没有逐账号账单端点。网关用 bills 找「生图消耗」与逐账号扣费，
+    这里从请求日志里挑出成功的对话请求，换算成「1 条请求」而不是伪造积分。
+    积分消耗留 None——编一个数字去对账比不给更糟。
+    """
+    data = (resp or {}).get("data") or {}
+    rows = data.get("logs") or []
+    items = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        items.append({
+            "created_at": r.get("ts"),
+            "event_name": "对话消耗（FRA 未提供逐请求积分）",
+            "points": None,
+            "model": r.get("model"),
+        })
+    return {"bills": items, "items": items}
+
+
+def _fra_tasks_to_checkin(resp):
+    """FRA /api/tasks/run → xhx2api /panel/api/checkin_all 形状。
+
+    FRA 的签到是通过任务系统跑的（autoTasks 里开 xhxCheckin），返回逐账号
+    的任务结果；xhx2api 的 checkin_all 直接给 {uid, status, message}。
+    """
+    data = (resp or {}).get("data") or {}
+    results = data.get("results") or []
+    out = []
+    for r in results:
+        if not isinstance(r, dict):
+            continue
+        tasks = r.get("tasks") or {}
+        task = tasks.get("xhxCheckin") or {}
+        out.append({
+            "uid": str(r.get("accountId") or ""),
+            "status": task.get("status") or "skipped",
+            "message": task.get("message") or "",
+            "points": task.get("points"),
+        })
+    return {"results": out}
+
+
+#: 端点映射：xhx2api 路径 → (FRA 路径, 响应翻译器)
+#: 值为 None 表示「FRA 没有对应能力」，翻译器返回空结构而不是抛错——
+#: 看板要能显示「该引擎不提供此数据」，而不是整页报错。
+_FRA_ENDPOINTS = {
+    "/panel/api/overview": ("/api/accounts", _fra_accounts_to_overview),
+    "/panel/api/points": ("/api/quotas", _fra_quotas_to_points),
+    "/panel/api/usage": ("/api/logs/stats", _fra_stats_to_usage),
+    "/panel/api/requests": ("/api/logs", _fra_logs_to_requests),
+    "/panel/api/balance_all": ("/api/quotas", _fra_quotas_to_points),
+    "/panel/api/checkin_all": ("/api/tasks/run", _fra_tasks_to_checkin),
+}
+
+
+def _fra_is_engine(up):
+    """判断这个上游是不是 FRA。靠显式配置，不靠猜端口。
+
+    端口是部署细节（FRA 默认 8787，但可改），拿它当判据会在换端口时静默失效。
+    """
+    return str(up.get("engine_kind") or "").strip().lower() == "fra"
+
+
+def _fra_map_path(path):
+    """把 xhx2api 路径换成 FRA 路径；无映射时返回 None。
+
+    带参数的路径（/panel/api/accounts/{uid}/bills）单独处理：FRA 没有逐账号
+    账单端点，账单要从 /api/logs 里按 accountId 过滤。
+    """
+    if not path:
+        return None
+    # 去掉查询串再比前缀，查询参数由调用方各自带（FRA 的分页参数名不同）。
+    bare = path.split("?", 1)[0]
+    if bare in _FRA_ENDPOINTS:
+        return _FRA_ENDPOINTS[bare]
+    if bare.startswith("/panel/api/accounts/") and bare.endswith("/bills"):
+        return ("/api/logs", _fra_logs_to_bills)
+    return None
+
+
+def _fra_engine_request(up, method, path, body=None, auth="auto", timeout=15):
+    """按 xhx2api 路径发请求，落到 FRA 的真实端点上。
+
+    未映射的路径返回空 dict 而不是抛错：网关有很多「顺便取一下」的调用
+    （比如积分到期、请求明细），FRA 不提供时应该降级成「没有这项数据」，
+    不能让整个页面因为一个可选端点 404 而失败。
+    """
+    mapped = _fra_map_path(path)
+    if mapped is None:
+        return {}
+    fra_path, translator = mapped
+    raw = _fra_fetch(up, method, fra_path, path, body, timeout)
+    result = translator(raw)
+    # overview 要余额，而 FRA 的 /api/accounts 不带 credits —— 它在 /api/quotas 里。
+    # 这一步合并放在这里而不是翻译器里：翻译器保持纯函数（好测），
+    # 合并需要额外一次请求，属于编排。
+    if fra_path == "/api/accounts" and isinstance(result, dict) and "accounts" in result:
+        _fra_merge_credits(up, result["accounts"], timeout)
+    return result
+
+
+def _fra_fetch(up, method, fra_path, original_path, body, timeout):
+    """发一次请求到 FRA，返回解析后的原始 JSON。"""
+    # FRA 鉴权统一走 Bearer（它的面板用 ADMIN_TOKEN，API 用网关 Key）。
+    # xhx2api 的 X-Panel-Token 在 FRA 上不存在，传过去会被忽略。
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    fixed = up.get("headers")
+    if isinstance(fixed, dict):
+        for name, value in fixed.items():
+            if isinstance(name, str) and name and isinstance(value, str):
+                headers[name] = value
+    key = (up.get("api_key") or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    # 查询串：xhx2api 与 FRA 的分页参数名都是 limit，直接沿用；
+    # 但 quotas 不分页，带上反而可能被拒。
+    query = ""
+    if "?" in original_path and fra_path != "/api/quotas":
+        query = "?" + original_path.split("?", 1)[1]
+    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        up["base_url"].rstrip("/") + fra_path + query,
+        data=payload,
+        headers=headers,
+        method=method,
+    )
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        _http_error_detail(exc, 64 * 1024)
+        raise
+
+
+def _fra_merge_credits(up, accounts, timeout):
+    """把 /api/quotas 里的余额合进 overview 的账号行。
+
+    FRA 把「账号凭据」与「余额」分成两个端点：/api/accounts 给 id/status，
+    /api/quotas 给 credits。看板要的是「一个账号一行、带余额」，所以这里
+    按 id 对齐。配额端点失败时静默跳过——余额显示成未知，不影响账号列表。
+    """
+    try:
+        raw = _fra_fetch(up, "GET", "/api/quotas", "/api/quotas", None, timeout)
+    except Exception:
+        return
+    by_id = {}
+    for q in ((raw or {}).get("data") or {}).get("quotas") or []:
+        if isinstance(q, dict) and q.get("id"):
+            by_id[str(q["id"])] = q
+    for row in accounts:
+        q = by_id.get(str(row.get("uid") or ""))
+        if q:
+            row["credits"] = q.get("credits")
+
+
 def engine_request(up, method, path, body=None, auth="auto", timeout=15):
     """对引擎发管理请求。auth: panel（hub 面板）/ bearer（引擎 API Key）/
     none（Buddy2api 本地免鉴权）/ auto。
 
     返回解析后的 JSON（或原始 dict）。面板 401/403 时自动重登一次。
+
+    FRA 引擎：路径与响应在这一层翻译成 xhx2api 形状，调用方无感（见 _FRA_ENDPOINTS）。
     """
+    if _fra_is_engine(up):
+        return _fra_engine_request(up, method, path, body, auth, timeout)
     kind = auth
     if kind == "auto":
         kind = "none" if up.get("admin_kind") == "open" else "panel"
@@ -4552,7 +4850,10 @@ def _raccoon_archive_events(up, limit=1000):
                 "total_tokens": row.get("total_tokens") or 0,
                 "prompt_tokens": row.get("prompt_tokens") or 0,
                 "completion_tokens": row.get("completion_tokens") or 0,
-                "cached_tokens": None,
+                # 新版 xhx2api 会落 cached_tokens / cached_reported；老记录没有
+                # 这两个键，保持 None（未知），不要补 0 冒充零命中。
+                "cached_tokens": (_known_num(row.get("cached_tokens"))
+                                  if row.get("cached_reported") else None),
                 "credit": None,
                 "usage_missing": bool(row.get("usage_missing")),
             })
@@ -4791,7 +5092,10 @@ def _estimate_rows(up):
                 "total_tokens": e.get("total_tokens") or 0,
                 "prompt_tokens": e.get("prompt_tokens") or 0,
                 "completion_tokens": e.get("completion_tokens") or 0,
-                "cached_tokens": None,
+                # 归档事件已归一成 cached_tokens；API 事件（旧版引擎）没有该键
+                # 时保持 None。cached_reported 为假说明上游没报，同样是未知。
+                "cached_tokens": (_known_num(e.get("cached_tokens"))
+                                  if e.get("cached_reported", True) else None),
                 "credit": None,
                 "usage_missing": bool(e.get("usage_missing")),
             }

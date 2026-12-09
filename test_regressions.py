@@ -5228,5 +5228,157 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         self.assertFalse(any(u.get("panel_password") == "admin" for u in example.get("upstreams", [])))
 
 
+    # ------------------------------------------------------------------
+    # 小浣熊引擎适配（xhx2api → free-riding-agent）
+    # ------------------------------------------------------------------
+
+    def _fra_scope(self):
+        """加载 router.py 里的 FRA 翻译器与端点表。
+
+        端点表是模块级 dict 赋值，isolated() 只取函数/类，所以这里单独 exec
+        那段赋值（它引用的翻译器已由 isolated 注入）。
+        """
+        names = [
+            "_fra_accounts_to_overview", "_fra_quotas_to_points",
+            "_fra_stats_to_usage", "_fra_logs_to_requests",
+            "_fra_logs_to_bills", "_fra_tasks_to_checkin",
+            "_fra_is_engine", "_fra_map_path",
+        ]
+        scope = isolated(ROOT / "router.py", names)
+        # 端点表：源码里是 _FRA_ENDPOINTS = {...}，直接构造等价映射
+        scope["_FRA_ENDPOINTS"] = {
+            "/panel/api/overview": ("/api/accounts", scope["_fra_accounts_to_overview"]),
+            "/panel/api/points": ("/api/quotas", scope["_fra_quotas_to_points"]),
+            "/panel/api/usage": ("/api/logs/stats", scope["_fra_stats_to_usage"]),
+            "/panel/api/requests": ("/api/logs", scope["_fra_logs_to_requests"]),
+            "/panel/api/balance_all": ("/api/quotas", scope["_fra_quotas_to_points"]),
+            "/panel/api/checkin_all": ("/api/tasks/run", scope["_fra_tasks_to_checkin"]),
+        }
+        return scope
+
+    def test_fra_engine_detected_by_explicit_config_not_port(self):
+        """引擎类型必须靠显式配置判定：端口是部署细节，拿它当判据会静默失效。"""
+        scope = self._fra_scope()
+        self.assertTrue(scope["_fra_is_engine"]({"engine_kind": "fra"}))
+        self.assertTrue(scope["_fra_is_engine"]({"engine_kind": " FRA "}))
+        # 端口一样但没配 engine_kind → 不是 FRA（可能是老 xhx2api 换了端口）
+        self.assertFalse(scope["_fra_is_engine"]({"base_url": "http://127.0.0.1:8787"}))
+        self.assertFalse(scope["_fra_is_engine"]({}))
+
+    def test_fra_path_mapping_covers_gateway_endpoints(self):
+        """网关用到的端点都要有映射；未知端点返回 None（降级成空数据）。"""
+        scope = self._fra_scope()
+        m = scope["_fra_map_path"]
+        self.assertEqual(m("/panel/api/overview")[0], "/api/accounts")
+        self.assertEqual(m("/panel/api/points")[0], "/api/quotas")
+        self.assertEqual(m("/panel/api/requests?limit=100")[0], "/api/logs")
+        # 逐账号账单走 logs 过滤
+        self.assertEqual(m("/panel/api/accounts/abc123/bills?limit=50")[0], "/api/logs")
+        # 未映射：不能抛错，返回 None 让调用方降级
+        self.assertIsNone(m("/panel/api/accounts/scan"))
+        self.assertIsNone(m(""))
+
+    def test_fra_accounts_translated_to_overview_shape(self):
+        """FRA 账号行 → xhx2api overview 形状，非小浣熊渠道要过滤掉。"""
+        scope = self._fra_scope()
+        resp = {"ok": True, "data": {"accounts": [
+            {"id": "acct-1", "provider": "xiaohuanxiong", "status": "valid",
+             "enabled": True, "label": "小浣熊 A", "credits": 3873,
+             "meta": {"deviceId": "dev-abc", "lastCheckin": "2026-12-09"}},
+            {"id": "acct-2", "provider": "xiaohuanxiong", "status": "credential_invalid",
+             "enabled": True, "label": "小浣熊 B", "credits": None, "meta": {}},
+            {"id": "kilo-1", "provider": "kilo-free", "status": "valid", "enabled": True},
+        ]}}
+        out = scope["_fra_accounts_to_overview"](resp)
+        rows = out["accounts"]
+        self.assertEqual(len(rows), 2, "非小浣熊渠道必须被过滤")
+        a = rows[0]
+        self.assertEqual(a["uid"], "acct-1")
+        self.assertEqual(a["credits"], 3873)
+        self.assertFalse(a["disabled"])
+        self.assertTrue(a["checked_in"])
+        self.assertEqual(a["device_bound"], "bound")
+        b = rows[1]
+        self.assertTrue(b["disabled"], "credential_invalid 不参与调度")
+        self.assertEqual(b["device_bound"], "unbound")
+
+    def test_fra_logs_preserve_cache_reported_tristate(self):
+        """cached_reported 必须原样透传：None/False/True 三种语义不能压成一个。"""
+        scope = self._fra_scope()
+        resp = {"ok": True, "data": {"logs": [
+            {"ts": "2026-12-09T06:21:29Z", "accountId": "a1", "model": "m1",
+             "status": 200, "promptTokens": 14, "completionTokens": 2,
+             "cachedTokens": 0, "cachedReported": False, "latencyMs": 640},
+            {"ts": "2026-12-09T06:22:00Z", "accountId": "a2", "model": "m2",
+             "status": 200, "promptTokens": 100, "completionTokens": 5,
+             "cachedTokens": 80, "cachedReported": True, "latencyMs": 300},
+        ]}}
+        out = scope["_fra_logs_to_requests"](resp)
+        rows = out["requests"]
+        self.assertEqual(len(rows), 2)
+        self.assertIs(rows[0]["cached_reported"], False, "上游没给字段要保留 False")
+        self.assertIs(rows[1]["cached_reported"], True)
+        self.assertEqual(rows[1]["cached_tokens"], 80)
+        # FRA 没有逐请求扣费：credit 必须是 None（未知），不能是 0（免费）
+        self.assertIsNone(rows[0]["credit"])
+
+    def test_fra_stats_marks_total_only_granularity(self):
+        """没有逐日拆分时必须显式标注，避免调用方当完整快照用。"""
+        scope = self._fra_scope()
+        out = scope["_fra_stats_to_usage"]({"data": {"totals": {
+            "requests": 2, "promptTokens": 14, "completionTokens": 2, "totalTokens": 16}}})
+        self.assertEqual(out["days"], [], "不能伪造逐日数据")
+        self.assertEqual(out["granularity"], "total_only")
+        self.assertEqual(out["total_tokens"], 16)
+
+    def test_fra_overview_merges_credits_from_quotas(self):
+        """余额在 /api/quotas 而不在 /api/accounts，overview 必须合并两处。
+
+        FRA 把「账号凭据」与「余额」分成两个端点。不合并的话看板每个账号都
+        显示「余额未知」，余量预估直接失效。
+        """
+        names = ["_fra_merge_credits"]
+        scope = isolated(ROOT / "router.py", names)
+        # 用一个假的 fetch 返回固定 quotas，避免打网络
+        scope["_fra_fetch"] = lambda up, method, fra_path, orig, body, timeout: {
+            "data": {"quotas": [
+                {"id": "a1", "provider": "xiaohuanxiong", "credits": 3873},
+                {"id": "a2", "provider": "xiaohuanxiong", "credits": 9000},
+            ]}
+        }
+        accounts = [
+            {"uid": "a1", "credits": None},
+            {"uid": "a2", "credits": None},
+            {"uid": "a3", "credits": None},  # quotas 里没有 → 保持未知
+        ]
+        scope["_fra_merge_credits"]({}, accounts, 5)
+        self.assertEqual(accounts[0]["credits"], 3873)
+        self.assertEqual(accounts[1]["credits"], 9000)
+        self.assertIsNone(accounts[2]["credits"], "查不到余额要留 None，不能写 0")
+
+    def test_fra_merge_credits_survives_quota_failure(self):
+        """配额端点挂了不能让账号列表一起失败——余额降级为未知即可。"""
+        names = ["_fra_merge_credits"]
+        scope = isolated(ROOT / "router.py", names)
+
+        def boom(*a, **k):
+            raise RuntimeError("quota endpoint down")
+
+        scope["_fra_fetch"] = boom
+        accounts = [{"uid": "a1", "credits": None}]
+        scope["_fra_merge_credits"]({}, accounts, 5)
+        self.assertIsNone(accounts[0]["credits"])
+        self.assertEqual(len(accounts), 1, "账号列表本身不能被丢掉")
+
+    def test_fra_bills_do_not_fabricate_credit(self):
+        """账单里的积分留 None：编一个数字去对账比不给更糟。"""
+        scope = self._fra_scope()
+        out = scope["_fra_logs_to_bills"]({"data": {"logs": [
+            {"ts": "2026-12-09T06:21:29Z", "model": "m1", "status": 200},
+        ]}})
+        items = out["bills"]
+        self.assertEqual(len(items), 1)
+        self.assertIsNone(items[0]["points"], "FRA 没有逐请求积分，不能编造")
+
 if __name__ == '__main__':
     unittest.main()
