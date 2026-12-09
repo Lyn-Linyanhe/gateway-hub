@@ -1871,15 +1871,42 @@ def _launch_spec(up):
             "env": env, "shell": shell}
 
 
+def _health_request(up):
+    """构造「探活这个上游」的 Request，返回 (request, path)。
+
+    ── 为什么要抽出来（2026-12 换引擎踩坑）─────────────────────────
+    探活路径原先在 `_upstream_health` 与 `platform_status` 两处各写了一遍，
+    都硬编码「raccoon 用 /healthz」。换成 FRA 后两处同时失效（FRA 用
+    /api/status 且需要 Bearer Key），平台卡与「启动引擎」确认一起报 404。
+    现在只在这里判定一次，两个调用点共用。
+
+    路径按引擎分：
+      hub 系（workbuddy / trae）→ /health（免鉴权）
+      xhx2api（老小浣熊）       → /healthz（免鉴权）
+      FRA（新小浣熊）           → /api/status（**需要 Bearer Key**）
+      WorkBuddy CodeArts 出口   → 沿用 WorkBuddy 的 /health
+    """
+    name = up.get("name")
+    if _codearts_workbuddy(up):
+        path = "/health"
+    elif name == "raccoon" and _fra_is_engine(up):
+        path = "/api/status"
+    elif name in ("raccoon", "codearts"):
+        path = "/healthz"
+    else:
+        path = "/health"
+    req = urllib.request.Request(up["base_url"].rstrip("/") + path)
+    if name == "raccoon" and _fra_is_engine(up):
+        key = (up.get("api_key") or "").strip()
+        if key:
+            req.add_header("Authorization", "Bearer " + key)
+    return req, path
+
+
 def _upstream_health(up, timeout=3):
-    """轻量健康检查（只读 /health），用于进程启动确认和设置页状态。"""
+    """轻量健康检查（只读探活端点），用于进程启动确认和设置页状态。"""
     try:
-        # xhx2api（raccoon）和旧 codearts2api 用 /healthz；WorkBuddy 原生
-        # CodeArts 出口复用 WorkBuddy 的 /health（JSON {"ok": true}）。
-        health_path = ("/health" if _codearts_workbuddy(up)
-                       else "/healthz" if up.get("name") in ("raccoon", "codearts")
-                       else "/health")
-        req = urllib.request.Request(up["base_url"].rstrip("/") + health_path)
+        req, _path = _health_request(up)
         with _urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace").strip()
         try:
@@ -4188,25 +4215,8 @@ def platform_status(up):
     if name == "codearts":
         out["codearts_backend"] = "workbuddy" if _codearts_workbuddy(up) else "codearts2api"
     try:
-        # 探活路径按引擎分：
-        #   hub 系（workbuddy / trae）  → /health（免鉴权）
-        #   xhx2api（老小浣熊）         → /healthz
-        #   FRA（新小浣熊）             → /api/status（**需要 Bearer Key**，
-        #                                 它没有免鉴权的健康端点）
-        #   WorkBuddy CodeArts 出口     → 沿用 WorkBuddy 的 /health
-        if _codearts_workbuddy(up):
-            health_path = "/health"
-        elif name == "raccoon" and _fra_is_engine(up):
-            health_path = "/api/status"
-        elif name in ("raccoon", "codearts"):
-            health_path = "/healthz"
-        else:
-            health_path = "/health"
-        req = urllib.request.Request(up["base_url"].rstrip("/") + health_path)
-        if name == "raccoon" and _fra_is_engine(up):
-            key = (up.get("api_key") or "").strip()
-            if key:
-                req.add_header("Authorization", "Bearer " + key)
+        # 探活路径只在一处判定（见 _health_request），避免两个调用点各写一遍。
+        req, _health_path = _health_request(up)
         with _urlopen(req, timeout=5) as resp:
             raw = resp.read().decode("utf-8", "replace").strip()
         try:
