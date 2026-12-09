@@ -5454,6 +5454,45 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         self.assertIsNone(accounts[0]["credits"])
         self.assertEqual(len(accounts), 1, "账号列表本身不能被丢掉")
 
+    def test_fra_checkin_output_is_accepted_by_raccoon_result(self):
+        """适配器输出必须能被 _raccoon_checkin_result 吃下。
+
+        ── 这条是为了拦住一个真实回归（2026-12-09）──────────────────
+        适配器第一版只回 {results: [...]}，而下游读的是 JobResult 计数
+        （ok/failed/skipped 三个非负整数），于是签到**跑了**却被判成
+        「响应格式无效」——面板与自动化全显示失败，每日 300 积分看似漏签。
+        单测直接把两层串起来跑，形状不对当场红。
+        """
+        scope = isolated(
+            ROOT / "router.py",
+            {"_fra_tasks_to_checkin", "_raccoon_checkin_result"})
+        resp = {"ok": True, "data": {"results": [
+            {"accountId": "a1", "provider": "xiaohuanxiong",
+             "tasks": {"xhxCheckin": {"status": "checked-in", "message": "签到成功 +300", "points": 300}}},
+            {"accountId": "a2", "provider": "xiaohuanxiong",
+             "tasks": {"xhxCheckin": {"status": "already", "message": "今日已签到"}}},
+            {"accountId": "a3", "provider": "xiaohuanxiong",
+             "tasks": {"xhxCheckin": {"status": "skipped", "message": "未绑可信设备"}}},
+            {"accountId": "a4", "provider": "xiaohuanxiong",
+             "tasks": {"xhxCheckin": {"status": "failed", "message": "HTTP 500"}}},
+        ]}}
+        adapter_out = scope["_fra_tasks_to_checkin"](resp)
+        self.assertEqual((adapter_out["ok"], adapter_out["failed"], adapter_out["skipped"]), (2, 1, 1))
+
+        # 关键：下游必须接受，不能报「格式无效」
+        final = scope["_raccoon_checkin_result"](adapter_out)
+        self.assertNotIn("error", final, final)
+        self.assertEqual(len(final["results"]), 4)
+        # 3 成功行（2 ok + 1 skipped）与 1 失败行
+        self.assertEqual(sum(1 for r in final["results"] if r.get("ok")), 3)
+        self.assertEqual(sum(1 for r in final["results"] if not r.get("ok")), 1)
+
+    def test_fra_checkin_missing_counts_is_rejected_loudly(self):
+        """计数缺失时要显式失败，不能被当成「成功的空签到」。"""
+        scope = isolated(ROOT / "router.py", {"_raccoon_checkin_result"})
+        out = scope["_raccoon_checkin_result"]({"results": [{"uid": "a1"}]})
+        self.assertIn("error", out)
+
     def test_fra_bills_do_not_fabricate_credit(self):
         """账单里的积分留 None：编一个数字去对账比不给更糟。"""
         scope = self._fra_scope()

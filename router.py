@@ -3306,24 +3306,62 @@ def _fra_logs_to_bills(resp):
 def _fra_tasks_to_checkin(resp):
     """FRA /api/tasks/run → xhx2api /panel/api/checkin_all 形状。
 
-    FRA 的签到是通过任务系统跑的（autoTasks 里开 xhxCheckin），返回逐账号
-    的任务结果；xhx2api 的 checkin_all 直接给 {uid, status, message}。
+    ── 形状必须带计数（2026-12-09 实测踩到）─────────────────────────
+    下游 `_raccoon_checkin_result` 读的是 **JobResult 计数**
+    （`ok` / `failed` / `skipped` 三个非负整数），不是逐账号数组。
+    第一版只回了 `{results: [...]}`，于是网关把一次**成功**的签到判成
+    「小浣熊签到响应格式无效：预期 JobResult 对象」——签到动作确实跑了，
+    但上层记成失败，面板与自动化都显示红。
+
+    FRA 的逐账号任务状态映射：
+        checked-in / already → ok      （今天已签也算成功）
+        skipped              → skipped
+        failed / 其它        → failed
     """
     data = (resp or {}).get("data") or {}
     results = data.get("results") or []
-    out = []
+    ok = failed = skipped = 0
+    details = []
     for r in results:
         if not isinstance(r, dict):
             continue
         tasks = r.get("tasks") or {}
         task = tasks.get("xhxCheckin") or {}
-        out.append({
-            "uid": str(r.get("accountId") or ""),
-            "status": task.get("status") or "skipped",
-            "message": task.get("message") or "",
-            "points": task.get("points"),
-        })
-    return {"results": out}
+        status = str(task.get("status") or "skipped")
+        uid = str(r.get("accountId") or "")
+        message = str(task.get("message") or "")
+        if status in ("checked-in", "already"):
+            ok += 1
+            details.append(f"{uid}: ok {message}".rstrip())
+        elif status == "skipped":
+            skipped += 1
+            # 把 FRA 的跳过原因折成下游认得的标签，_raccoon_checkin_result
+            # 据此给出「N 个未绑可信设备」这类可读说明。
+            low = message.lower()
+            if "device" in low or "设备" in message or "unbound" in low:
+                tag = "unbound"
+            elif "not yet" in low or "尚未发放" in message or "pending" in low:
+                tag = "pending"
+            else:
+                tag = "ineligible"
+            details.append(f"{uid}: {tag} {message}".rstrip())
+        else:
+            failed += 1
+            details.append(f"{uid}: failed {message}".rstrip())
+    return {
+        "ok": ok,
+        "failed": failed,
+        "skipped": skipped,
+        "details": details,
+        "job": "checkin",
+        "results": [
+            {"uid": str(r.get("accountId") or ""),
+             "status": (r.get("tasks") or {}).get("xhxCheckin", {}).get("status") or "skipped",
+             "message": (r.get("tasks") or {}).get("xhxCheckin", {}).get("message") or "",
+             "points": (r.get("tasks") or {}).get("xhxCheckin", {}).get("points")}
+            for r in results if isinstance(r, dict)
+        ],
+    }
 
 
 #: 端点映射：xhx2api 路径 → (FRA 路径, 响应翻译器)
