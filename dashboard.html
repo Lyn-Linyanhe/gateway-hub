@@ -409,7 +409,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       <button class="row" id="btn-engine-menu" type="button" aria-expanded="false" aria-controls="engine-popover"><span>↗ 各引擎外部看板</span><span style="margin-left:auto">▾</span></button>
       <div class="engine-popover hidden" id="engine-popover">
         <a class="row" data-engine-link="workbuddy" href="http://127.0.0.1:8788/" target="_blank" rel="noopener">↗ WorkBuddy 引擎看板</a>
-        <a class="row" data-engine-link="raccoon" href="http://127.0.0.1:7867/panel/" target="_blank" rel="noopener">↗ 小浣熊 引擎面板</a>
+        <a class="row" data-engine-link="raccoon" href="http://127.0.0.1:8799/" target="_blank" rel="noopener">↗ 小浣熊 引擎面板</a>
         <a class="row" data-engine-link="trae" href="http://127.0.0.1:8791/" target="_blank" rel="noopener">↗ Trae 引擎看板</a>
         <a class="row" data-engine-link="codearts" href="http://127.0.0.1:8788/" target="_blank" rel="noopener">↗ 码道 CodeArts（WorkBuddy 出口）</a>
       </div>
@@ -3148,10 +3148,14 @@ document.getElementById('btn-acc-reset').onclick=()=>{
 
 
 /* 左下角引擎看板链接：只显示启用平台，并跟随 config.json 中的真实端口/地址与 CodeArts 出口类型。 */
-function engineDashboardHref(name, baseUrl){
+function engineDashboardHref(name, baseUrl, engineKind){
   const base=String(baseUrl||'').trim().replace(/\/+$/,'');
   if(!base) return '';
-  return name==='raccoon' ? (base+'/panel/') : (base+'/');
+  // 小浣熊是双引擎（2026-12-09 起）：对话/账号走 FRA，它的管理台在根路径 `/`；
+  // 生图走 xhx2api，旧面板在 `/panel/`。base_url 现在指向 FRA，一律拼
+  // `/panel/` 会 404（实测 http://127.0.0.1:8799/panel/ = 404）。
+  if(name==='raccoon') return engineKind==='fra' ? (base+'/') : (base+'/panel/');
+  return base+'/';
 }
 function applyEngineLinks(platforms){
   const byName=new Map((platforms||[]).map(p=>[p.name,p]));
@@ -3162,7 +3166,7 @@ function applyEngineLinks(platforms){
     a.classList.toggle('hidden', !show);
     if(!p) return;
     if(p.base_url){
-      const href=engineDashboardHref(name,p.base_url);
+      const href=engineDashboardHref(name,p.base_url,p.engine_kind);
       if(href) a.href=href;
     }
     if(name==='codearts'){

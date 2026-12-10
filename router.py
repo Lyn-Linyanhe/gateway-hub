@@ -4338,6 +4338,10 @@ def platform_status(up):
                                    else "browser credits snapshot（浏览器同步）"),
                       "qwenwork": "qwenwork_reset_at configuration"}
     out = {"name": name, "base_url": up["base_url"], "health": False, "accounts": [],
+           # 前端「引擎看板」链接按引擎选面板路径：小浣熊双引擎下 FRA 的管理台在
+           # 根路径、xhx2api 在 /panel/，只看 base_url 分不出来（见 dashboard.html
+           # engineDashboardHref）。
+           "engine_kind": up.get("engine_kind") or "",
            "inflight": _inflight.get(name, 0), "error": "",
            "observed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
            "data_state": "unknown", "balance_state": "unknown",
