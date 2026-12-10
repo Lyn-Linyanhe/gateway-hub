@@ -1980,8 +1980,13 @@ def _start_platform_locked(up):
             return {"ok": False, "error": f"无法写引擎日志: {exc}"}
         flags = 0
         if os.name == "nt":
+            # CREATE_NO_WINDOW：DETACHED_PROCESS 只阻止子进程继承**父进程的**
+            # 控制台；控制台程序（cmd.exe → node）在无控制台时会被系统新开一个
+            # **可见**黑框，每次启停平台都弹窗。加这个标志让它建隐藏控制台，
+            # 输出仍然写进 engine-<name>.log。
             flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                     | getattr(subprocess, "DETACHED_PROCESS", 0))
+                     | getattr(subprocess, "DETACHED_PROCESS", 0)
+                     | getattr(subprocess, "CREATE_NO_WINDOW", 0))
         try:
             env = {**os.environ, **spec["env"]} if spec["env"] else None
             proc = subprocess.Popen(spec["command"], cwd=spec["cwd"], env=env,
