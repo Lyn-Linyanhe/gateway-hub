@@ -5341,131 +5341,210 @@ def _raccoon_credit_daily_dir(up):
 
 
 def _raccoon_snapshot_rates(up, days=7):
-    """用 FRA 的按日积分快照算「Σ实扣 ÷ Σtoken」，按账号按模型摊。
+    """用「限时积分当日已用」÷「当日 token 结构」拟合模型单价（区分缓存）。
 
-    ── 为什么需要这条备用口径 ─────────────────────────────────────────
-    FRA 的请求日志只有 token，没有逐请求扣费，于是 `matched_bill` 在双引擎下
-    **永远配不上**，所有模型恒为「样本不足」。但 FRA 自己会把每个账号当天的
-    「首次/最新余额」落进 credit-daily-*.json —— 同一天内 `first - latest`
-    就是该账号当天的真实净扣费（单位：积分）。
+    ── 为什么用限时积分，不用余额差分 ─────────────────────────────────
+    小浣熊把积分分成两个池（FRA /api/quotas 里逐账号可见）：
+      · 限时积分 —— 每天给 300，按日重置
+      · 永久积分 —— 9000 起始额度，不按日重置，`used` 是跨账号历史累计
+    **当日消耗只记在限时池**：它的 `used` 是当天真实扣费，不像余额差分那样
+    被签到/充值污染。本机实锤：acct-236f7a209e 余额 +126（签到 +300），
+    真实消耗 174 —— 与限时池 used=174 完全吻合；余额差分只会得到 +126。
 
-    ── 必须按账号算，且必须排除余额上涨的账号 ──────────────────────────
-    FRA 的 credit-stats 按 family 汇总，实测本机直接失效：某账号签到 +300、
-    另一账号扣费，family 级差分把两者相抵。更关键的是**入账会掩盖扣费** ——
-    本机实测 acct-236f7a209e 当天花了积分，余额反而 +262（签到 +300 盖过了
-    38 的真实扣费）。所以净上涨的账号一律不进分母：拿它的 token 除以一个
-    被签到污染的数字，会把单价算低、余量预测虚高。
+    ── 为什么必须区分缓存 ─────────────────────────────────────────────
+    小浣熊对缓存命中的 prompt 单独计价，而且便宜得多。本机用 5 个账号当天的
+    (未缓存 token, 缓存 token, 实扣) 做最小二乘，得到约**未缓存 52 分/Mtok、
+    缓存 3.4 分/Mtok**（15 倍差），对 5 个账号的预测误差都在 ±4 点以内。
+    只拿「总 token ÷ 积分」算单价，会随缓存命中率在 9～27 分/Mtok 之间摆动
+    （实测命中率 64%～97%），余量预测跟着差 3 倍。所以这里分别记两侧并拟合。
 
-    返回 {model: {"rate": 分/Mtok, "samples": n, "tokens": n, "accounts": n}}。
-    只有「账号内单一模型」才摊到模型；一个账号当天跑了多个模型时，模型级
-    摊分不可靠，只在样本量足够时按 token 占比摊（此处保守：不摊）。
+    ── used 的口径边界 ───────────────────────────────────────────────
+    「限时积分 used」是当天消耗，看起来正是想要的分子；但它也包含对话以外的
+    扣费（生图走 xh2api，不在 FRA 日志里 → 分子有、分母没有）。所以拟合完
+    必须回代验证残差，超阈值就只用综合单价（见 _raccoon_two_price_fit）。
+
+    返回 {model: {"rate": 综合分/Mtok, "cache_share", "tokens", "miss",
+                  "cached", "accounts", 以及可选的 "miss_rate"/"cached_rate"/
+                  "fit_error"/"fit_accounts"}}。
     """
-    folder = _raccoon_credit_daily_dir(up)
-    if not folder:
+    quotas = _raccoon_quota_pools(up)
+    if not quotas:
         return {}
-    try:
-        names = sorted(n for n in os.listdir(folder)
-                       if n.startswith("credit-daily-") and n.endswith(".json"))
-    except OSError:
-        return {}
-    names = names[-int(days):]
-    # accountId → day → {"spent": 积分, "models": {model: tokens}}
-    per_day = []
-    for name in names:
-        path = os.path.join(folder, name)
-        try:
-            with open(path, encoding="utf-8") as handle:
-                day = json.load(handle)
-        except (OSError, ValueError):
-            continue
-        if not isinstance(day, dict):
-            continue
-        snaps = (day.get("snapshots") or {}).get("xiaohuanxiong") or {}
-        if not isinstance(snaps, dict):
-            continue
-        row = {}
-        for account, snap in snaps.items():
-            if not isinstance(snap, dict):
-                continue
-            first = _known_num(snap.get("first"))
-            latest = _known_num(snap.get("latest"))
-            if first is None or latest is None:
-                continue
-            row[str(account)] = {
-                "spent": first - latest,
-                # 快照窗口：积分差只覆盖 [firstAt, latestAt] 之间的请求。
-                # 不按窗口过滤就会把窗口外的 token 也算进分母 —— 本机实测
-                # 余额差窗口是 09:31→15:02，而日志里还有窗口外的请求，
-                # 直接把账号 A 的 token 高估一倍、单价被算低一半。
-                "from": _iso_epoch(snap.get("firstAt")),
-                "to": _iso_epoch(snap.get("latestAt")),
-            }
-        per_day.append((str(day.get("day") or ""), row))
-    if not per_day:
-        return {}
-
-    # 每个账号在每个窗口内的模型 token 分布，来自 FRA 请求日志。
-    log_models = _raccoon_log_account_models(up, days)
-    acc_credit = {}
-    acc_tokens = {}
+    log_tokens = _raccoon_log_account_models(up, days)
+    # accountId → {model: {"tokens", "miss", "cached"}}
     acc_models = {}
-    for day, row in per_day:
-        for account, info in row.items():
-            spent = info.get("spent") or 0
-            if spent <= 0:
-                # 余额上涨（签到/充值）或持平：这天的积分差不是净扣费，
-                # 拿它的 token 去除会把单价算低。
-                continue
-            entries = (log_models.get(day) or {}).get(account) or []
-            start = info.get("from") or 0.0
-            end = info.get("to") or 0.0
-            # 只取快照窗口内的请求：积分差只对应这段时间的消耗。
-            windowed = [e for e in entries
-                        if (not start or e["at"] >= start - 1)
-                        and (not end or e["at"] <= end + 1)]
-            tokens_by_model = {}
-            for e in windowed:
-                tokens_by_model[e["model"]] = (
-                    tokens_by_model.get(e["model"], 0.0) + e["tokens"])
-            total = sum(tokens_by_model.values())
-            if total <= 0:
-                continue
-            acc_credit[account] = acc_credit.get(account, 0.0) + spent
-            acc_tokens[account] = acc_tokens.get(account, 0.0) + total
+    for _day, accounts in log_tokens.items():
+        for account, entries in accounts.items():
             bucket = acc_models.setdefault(account, {})
-            for model, value in tokens_by_model.items():
-                bucket[model] = bucket.get(model, 0.0) + value
+            for entry in entries:
+                slot = bucket.setdefault(
+                    entry["model"], {"tokens": 0.0, "miss": 0.0, "cached": 0.0})
+                slot["tokens"] += entry["tokens"]
+                slot["miss"] += entry.get("miss", entry["tokens"])
+                slot["cached"] += entry.get("cached", 0.0)
+
     out = {}
-    for account, credit in acc_credit.items():
-        tokens = acc_tokens.get(account) or 0
+    for account, info in quotas.items():
+        used = info.get("used") or 0.0
         models = acc_models.get(account) or {}
-        if credit <= 0 or tokens < 500 or not models:
+        total = sum(m["tokens"] for m in models.values())
+        if used <= 0 or total < 500 or not models:
             continue
-        # 单模型账号：整笔积分直接归这个模型。
-        # 多模型账号：只有一个模型占 ≥98% token 时才按它算（那 2% 的
-        # 残余不足以把单价带偏）；否则积分无法在模型间拆分，宁可不算。
         if len(models) == 1:
-            model, model_tokens = next(iter(models.items()))
+            model = next(iter(models))
+            slot_src = models[model]
         else:
-            top_model, top_tokens = max(models.items(), key=lambda kv: kv[1])
-            if top_tokens < tokens * 0.98:
+            top_model, top = max(models.items(), key=lambda kv: kv[1]["tokens"])
+            if top["tokens"] < total * 0.98:
                 continue
-            model, model_tokens = top_model, tokens
-        if model_tokens < 500:
+            model, slot_src = top_model, top
+        if slot_src["tokens"] < 500:
             continue
-        slot = out.setdefault(model, {"credit": 0.0, "tokens": 0.0})
-        slot["credit"] += credit
-        slot["tokens"] += model_tokens
-        slot["accounts"] = slot.get("accounts", 0) + 1
-    return {
-        model: {
+        slot = out.setdefault(model, {
+            "tokens": 0.0, "miss": 0.0, "cached": 0.0,
+            "credit": 0.0, "accounts": 0, "points": []})
+        slot["tokens"] += slot_src["tokens"]
+        slot["miss"] += slot_src["miss"]
+        slot["cached"] += slot_src["cached"]
+        slot["credit"] += used
+        slot["accounts"] += 1
+        slot["points"].append((slot_src["miss"], slot_src["cached"], used))
+
+    result = {}
+    for model, slot in out.items():
+        if slot["tokens"] < 500 or slot["credit"] <= 0:
+            continue
+        entry = {
             "rate": slot["credit"] / slot["tokens"] * 1_000_000,
+            "cache_share": (slot["cached"] / slot["tokens"]
+                            if slot["tokens"] else 0.0),
             "tokens": slot["tokens"],
-            "accounts": slot.get("accounts", 0),
+            "miss": slot["miss"],
+            "cached": slot["cached"],
+            "accounts": slot["accounts"],
         }
-        for model, slot in out.items()
-        if slot["tokens"] >= 500
+        # 缓存价远低于未缓存价，只按「总 token 平均」会随命中率在 9～27
+        # 分/Mtok 之间摆动。有 3 个以上账号时，用各账号的
+        # (未缓存, 缓存, 实扣) 做最小二乘，把两个价格分开解出来。
+        fit = _raccoon_two_price_fit(slot["points"])
+        if fit:
+            entry.update(fit)
+        result[model] = entry
+    return result
+
+
+#: 双价拟合的最少账号数。2 个账号解不出两个价格 + 截距，只能退化成单价比。
+RACCOON_FIT_MIN_ACCOUNTS = 3
+#: 拟合的中位相对残差上限。单账号残差大不否掉整条拟合（它可能混了生图等
+#: 对话外扣费），但若**一半以上**账号都对不上，说明两价格模型本身不成立。
+RACCOON_FIT_MAX_REL_ERROR = 0.15
+#: 残差均值上限（有符号）。模型假设「无 token 即无消耗」，残差应正负相抵；
+#: 系统性同号说明混进了与 token 无关的固定扣费，两个 token 价已被带偏。
+RACCOON_FIT_MAX_BIAS = 0.10
+
+
+def _raccoon_two_price_fit(points):
+    """解 used ≈ a×未缓存 + b×缓存（两参数，不设截距），返回两个分价。
+
+    ── 为什么只要两个参数 ─────────────────────────────────────────────
+    一开始试过带截距的三参数（a、b、c）。本机实测数据上它严重病态：各账号的
+    缓存/未缓存比例彼此接近，两列高度共线，解出的缓存价会大于未缓存价
+    （物理上不可能），只能整批作废。去掉截距后条件数好得多，而且「每 token
+    有固定单价」本来就该过原点 —— 没有请求就没有消耗。
+
+    ── 为什么要回代验残差 ─────────────────────────────────────────────
+    「缓存更便宜」这个结论是从实测反推的，协议没有公开。若某天混进了对话以外
+    的扣费（生图走 xhx2api，不在 FRA 日志里：分子有、分母没有），两参数会去
+    迁就那些点，解出来的价格看似合理实则错。所以拟合完回代预测每个账号，
+    相对误差超阈值就整个作废，只保留综合单价。
+
+    返回 None 表示样本不足或不通过校验；否则 {"miss_rate", "cached_rate",
+    "fit_error", "fit_accounts"}（价格为分/Mtok）。
+    """
+    usable = [(m, c, u) for m, c, u in points if m > 0 and u > 0]
+    if len(usable) < RACCOON_FIT_MIN_ACCOUNTS:
+        return None
+    # 正规方程 [[Σm², Σmc], [Σmc, Σc²]] · [a, b] = [Σmu, Σcu]
+    mm = sum(m * m for m, _c, _u in usable)
+    mc = sum(m * c for m, c, _u in usable)
+    cc = sum(c * c for _m, c, _u in usable)
+    mu = sum(m * u for m, _c, u in usable)
+    cu = sum(c * u for _m, c, u in usable)
+    det = mm * cc - mc * mc
+    # 相对奇异判定：两列几乎共线时 det 会远小于 mm·cc
+    if det <= 0 or det < (mm * cc) * 1e-9:
+        return None
+    a = (mu * cc - cu * mc) / det
+    b = (cu * mm - mu * mc) / det
+    # 物理约束：两个价格都必须为正，且缓存价不高于未缓存价（缓存本质是
+    # 复用前缀，不该比新 token 更贵）。
+    if a <= 0 or b < 0 or b > a:
+        return None
+    errors = sorted(abs(a * miss + b * cached - used) / max(used, 1e-9)
+                    for miss, cached, used in usable)
+    # 用中位数而不是最大值：单个账号混入额外扣费（生图、别的客户端）时
+    # 它自己的残差会很大，但那是**那个账号**的问题，不该否掉整条拟合。
+    # 实测 5 个账号里 4 个残差 ≤6%、1 个 38%（该号当天有生图），
+    # 拿最大值判定会把本来成立的模型整批丢掉。
+    median_error = errors[len(errors) // 2]
+    if median_error > RACCOON_FIT_MAX_REL_ERROR:
+        return None
+    # 截距检验：模型假设「没有 token 就没有消耗」，所以残差应当正负相抵。
+    # 若残差系统性同号（例如所有账号都被多扣了固定点数），说明混入了与 token
+    # 无关的扣费（按张计费的生图），两个 token 价已经吸收了那部分，不可信。
+    signed = [(a * miss + b * cached - used) / max(used, 1e-9)
+              for miss, cached, used in usable]
+    mean_residual = sum(signed) / len(signed)
+    if abs(mean_residual) > RACCOON_FIT_MAX_BIAS:
+        return None
+    return {
+        "miss_rate": a * 1_000_000,
+        "cached_rate": b * 1_000_000,
+        "fit_error": round(median_error, 4),
+        "fit_worst": round(errors[-1], 4),
+        "fit_bias": round(mean_residual, 4),
+        "fit_accounts": len(usable),
     }
+
+
+def _raccoon_quota_pools(up):
+    """读 FRA /api/quotas，取每个小浣熊账号「限时积分」的当日已用量。
+
+    返回 {accountId: {"used": n, "total": n, "remaining": n}}。
+
+    为什么只取限时池：见 _raccoon_snapshot_rates 的说明 —— 只有它按日重置，
+    `used` 就是当天真实扣费；永久池的 used 是跨账号历史累计，拿来除了会让
+    单价被历史摊薄。
+    """
+    try:
+        raw = _fra_fetch(up, "GET", "/api/quotas", "/api/quotas", None, 20)
+    except Exception as exc:
+        log("raccoon estimate: quotas unavailable: %s: %s"
+            % (type(exc).__name__, exc))
+        return {}
+    rows = ((raw or {}).get("data") or {}).get("quotas") or []
+    out = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("provider") or "") != "xiaohuanxiong":
+            continue
+        account = str(row.get("id") or "")
+        pools = row.get("quotas") if isinstance(row.get("quotas"), dict) else {}
+        limited = None
+        for name, value in pools.items():
+            if "限时" in str(name) and isinstance(value, dict):
+                limited = value
+                break
+        if not account or not limited:
+            continue
+        used = _known_num(limited.get("used"))
+        remaining = _known_num(limited.get("remaining"))
+        total = _known_num(limited.get("total"))
+        if used is None:
+            continue
+        out[account] = {"used": used, "remaining": remaining, "total": total}
+    return out
 
 
 def _raccoon_log_account_models(up, days=7):
@@ -5511,10 +5590,16 @@ def _raccoon_log_account_models(up, days=7):
                       + _msg_tokens(row.get("completionTokens")))
             if tokens <= 0:
                 continue
+            prompt = _msg_tokens(row.get("promptTokens"))
+            cached = min(_msg_tokens(row.get("cachedTokens")), prompt)
             rows.setdefault(account, []).append({
                 "at": _iso_epoch(row.get("ts")),
                 "model": model,
                 "tokens": tokens,
+                # 缓存命中与未命中分开记：上游对这两部分计价差约 8 倍，
+                # 合成一个总数会让单价随缓存比例剧烈摆动。
+                "cached": cached,
+                "miss": max(0.0, tokens - cached),
             })
     return out
 
@@ -6048,23 +6133,38 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
     note = "样本不足，暂不估算"
     snapshot = raccoon_snapshot if isinstance(raccoon_snapshot, dict) else {}
     if name == "raccoon" and snapshot.get("rate"):
-        # 双引擎替代口径：FRA 不记逐请求积分，改用它自己的每日余额快照差分。
+        # 双引擎替代口径：FRA 不记逐请求积分，改用「限时积分当日已用」。
         # 只在「同一账号当天只跑这一个模型」时才摊到模型；多模型账号已在
         # _raccoon_snapshot_rates 里排除，不会走到这里。
         # 这条必须排在 raccoon_seen 说明之前：FRA 下请求永远存在、但永远
         # 配不上账单，先判 seen 会把这个可用的实测单价挡掉。
         rate = snapshot["rate"]
-        source = "snapshot_delta"
+        source = "limited_pool"
         samples = snapshot.get("accounts") or 0
         sample_tokens = int(snapshot.get("tokens") or 0)
         sample_hours = mhours
-        note = ("按 FRA 每日余额快照差分：Σ实扣 ÷ Σtoken；"
-                "仅计当天只跑这一个模型的账号，余额上涨（签到/充值）的账号已排除")
+        share = (snapshot.get("cache_share") or 0.0) * 100
+        miss_rate = snapshot.get("miss_rate")
+        cached_rate = snapshot.get("cached_rate")
+        if miss_rate is not None and cached_rate is not None:
+            note = ("按 %d 个账号实测拟合：未缓存 %.1f、缓存 %.1f 分每百万 token"
+                    "（中位残差 %.1f%%）。可跑量对缓存命中率极敏感——当前样本 "
+                    "%.0f%% 命中，全命中与全不命中之间差约 %.0f 倍"
+                    % (snapshot.get("fit_accounts") or 0, miss_rate,
+                       cached_rate, (snapshot.get("fit_error") or 0.0) * 100,
+                       share, miss_rate / cached_rate if cached_rate else 0))
+        else:
+            note = ("按「限时积分当日已用 ÷ 当日 token」实测（限时池每天重置）；"
+                    "样本缓存命中 %.0f%%，缓存与未缓存未分离，"
+                    "命中率变化时估值会跟着变" % share)
     elif name == "raccoon" and raccoon_seen.get(public):
-        # 有请求但没配上账单：账单按账号只取最近 200 条，模型近期没被
-        # 调用时两者时间窗不重叠。如实说明，别让人以为是引擎坏了。
-        note = ("有 %d 条请求但未配上账单（账单只取最近 200 条，"
-                "该模型近期未调用），暂不估算" % raccoon_seen[public])
+        # 有请求但没配上账单。双引擎下两种成因都要说清：
+        #   · FRA 日志根本没有逐请求积分 → matched_bill 恒为空；
+        #   · 没拿到限时池用量（引擎未查过额度页）→ 快照口径也算不出来。
+        # 只报「账单只取最近 200 条」会误导成「模型近期没被调用」。
+        note = ("有 %d 条请求，但既没配上逐请求账单（FRA 不记这项），"
+                "也没拿到限时积分的当日用量（需要引擎先查一次额度），"
+                "暂不估算" % raccoon_seen[public])
     if name == "qwenwork":
         spec = _qwen_sample(public, public)
         if spec and qwen_anchor is not None:
@@ -6113,10 +6213,24 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
             note = ("最近 %d 条请求都是限免（%d token，0 积分），"
                     "收费期单价待测" % (free_rows, free_tokens))
     est = None
+    est_range = None
     if model_balance is None:
         note = "余额待测，暂不估算"
     elif rate is not None:
         est = int(model_balance / rate * 1_000_000)
+    # 双价模型下「能跑多少 token」不是单值：它完全取决于缓存命中率。
+    # 命中 100% 与 0% 之间差 8 倍（实测未缓存 57.8 / 缓存 7.2 分每百万）。
+    # 所以给出区间而不是假装有一个确定值。
+    if (est is not None and model_balance is not None
+            and snapshot.get("miss_rate") and snapshot.get("cached_rate")):
+        # 单价是「分/Mtok」，所以 余额(分) ÷ (分/Mtok) × 1e6 = token。
+        # 上下界：全缓存最省（能跑最多），全未缓存最贵（能跑最少）。
+        def _tokens_at(per_mtok):
+            return int(model_balance / (per_mtok / 1_000_000))
+        hi = _tokens_at(snapshot["cached_rate"]) if snapshot["cached_rate"] > 0 else None
+        lo = _tokens_at(snapshot["miss_rate"]) if snapshot["miss_rate"] > 0 else None
+        if hi and lo and lo < hi:
+            est_range = [lo, hi]
     purchase_fn = globals().get("_purchase_economics")
     purchase = purchase_fn(name, realm) if callable(purchase_fn) else None
     rmb_per_mtok = None
@@ -6130,7 +6244,7 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         rmb_checkin = rate * purchase["effective_rmb_per_credit"]
         if rmb_checkin > 0:
             tokens_checkin = int(1_000_000 / rmb_checkin)
-    return {
+    result = {
         "model": label,
         "rate_per_mtok": (round(rate, 4) if rate is not None else None),
         "rate_source": source,
@@ -6138,11 +6252,22 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         "sample_tokens": sample_tokens,
         "sample_hours": sample_hours,
         "est_tokens": est,
+        # 缓存命中率决定的上下界（只有双价拟合可用时才有）：
+        # [全未缓存, 全缓存] 两种极端下余额能跑的 token 数。
+        "est_tokens_range": est_range,
         "model_balance": (round(model_balance, 2)
                           if model_balance is not None else None),
         "balance_scope": scope,
         "note": note,
         "free_tokens": free_tokens,
+        # 缓存/未缓存分开的分价（只有样本足够且拟合通过时才有）。它们才是
+        # 账单的真实计价单位；rate_per_mtok 只是按当前命中率折算的综合值。
+        "miss_rate_per_mtok": (round(snapshot["miss_rate"], 4)
+                               if snapshot.get("miss_rate") is not None else None),
+        "cached_rate_per_mtok": (round(snapshot["cached_rate"], 4)
+                                 if snapshot.get("cached_rate") is not None else None),
+        "cache_share_pct": (round((snapshot.get("cache_share") or 0.0) * 100, 1)
+                            if snapshot else None),
         # 人民币口径：采购价 ÷ 初始积分 × 实测积分/Mtok。只对同一模型的
         # 不同买号方案/平台有意义，不能跨模型当能力或性价比结论。
         "rmb_per_mtok": (round(rmb_per_mtok, 6)
@@ -6159,6 +6284,7 @@ def _estimate_model_entry(name, public, label, mrows, model_balance, scope,
         "daily_checkin_credits": (purchase or {}).get("daily_checkin_credits"),
         "checkin_days": (purchase or {}).get("checkin_days"),
     }
+    return result
 
 
 def _infer_cache_tokens(rows, window=1800.0):
@@ -6385,6 +6511,25 @@ def estimate_snapshot(force=False):
                 "balance_unit": PLATFORM_BALANCE_UNIT.get(name, "积分")}
         purchase_fn = globals().get("_purchase_economics")
         item["purchase"] = purchase_fn(name) if callable(purchase_fn) else None
+        if name == "raccoon":
+            # 小浣熊每天还额外发一份「限时积分」（实测 300/天，按日重置、
+            # 约 7 天后到期）。它不是签到奖励、也不在 9000 的买号额度里，
+            # 所以不并进 purchase.initial_credits；单独给出来，让人知道
+            # 「每天不花买号额度也能跑多少」。
+            try:
+                pools = _raccoon_quota_pools(up)
+            except Exception:
+                pools = {}
+            daily = [p.get("total") for p in pools.values()
+                     if p.get("total") and p.get("remaining") is not None]
+            if daily:
+                item["daily_free_pool"] = {
+                    "per_account": max(daily),
+                    "accounts": len(daily),
+                    "total": round(sum(daily), 2),
+                    "unit": PLATFORM_BALANCE_UNIT.get(name, "积分"),
+                    "note": "限时积分：每天发放、按日重置，不计入买号额度",
+                }
         try:
             rows = _estimate_rows(up)
         except Exception as exc:

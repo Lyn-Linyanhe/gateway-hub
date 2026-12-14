@@ -55,7 +55,8 @@ def isolated(path, names, extra=None):
             "%s missing symbols: %s" % (Path(path).name, sorted(missing)))
     scope = dict(json=json, re=re, os=os, subprocess=subprocess, secrets=secrets, time=time,
                  BaseHTTPRequestHandler=BaseHTTPRequestHandler,
-                 HTTPException=HTTPException, CONFIG={}, log=lambda *_: None)
+                 HTTPException=HTTPException, CONFIG={}, log=lambda *_: None,
+                 datetime=datetime)
     scope.update(extra or {})
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
     return scope
@@ -892,6 +893,31 @@ class GatewayTests(unittest.TestCase):
         model=self.ns['estimate_snapshot'](True)['platforms'][0]['models'][0]
         self.assertIsNone(model['rate_per_mtok'])
         self.assertIsNone(model['est_tokens'])
+
+    def test_raccoon_est_tokens_range_matches_unit(self):
+        """双价模型的「可跑 token」区间必须与综合估值同量纲。
+
+        单价是「分/Mtok」，余额是「分」：token = 余额 ÷ (分/Mtok) × 1e6。
+        这里锁住这个换算 —— 写错一处就会出现「6 万亿亿 token」这种数字。
+        """
+        snapshot = {"rate": 15.0, "miss_rate": 58.0, "cached_rate": 7.2,
+                    "cache_share": 0.86, "tokens": 1_000_000,
+                    "accounts": 5}
+        entry = self.ns["_estimate_model_entry"](
+            "raccoon", "sn-deepseek-v4-1-flash-1017",
+            "sn-deepseek-v4-1-flash-1017", [], 35504.0, "",
+            now=time.time(), raccoon_snapshot=snapshot)
+        # 综合：35504 ÷ 15 × 1e6 ≈ 2.37e9
+        self.assertAlmostEqual(entry["est_tokens"] / 2.367e9, 1.0, places=2)
+        lo, hi = entry["est_tokens_range"]
+        # 全未缓存最贵 → 最少 token；全缓存最便宜 → 最多
+        self.assertAlmostEqual(lo / (35504 / 58.0 * 1e6), 1.0, places=6)
+        self.assertAlmostEqual(hi / (35504 / 7.2 * 1e6), 1.0, places=6)
+        self.assertLess(lo, entry["est_tokens"])
+        self.assertLess(entry["est_tokens"], hi)
+        # 两个分价必须原样透出，前端据此展示真实计价单位
+        self.assertAlmostEqual(entry["miss_rate_per_mtok"], 58.0)
+        self.assertAlmostEqual(entry["cached_rate_per_mtok"], 7.2)
 
     def test_account_balance_unknown_and_zero(self):
         for name in ('normalize_wb','normalize_qoder'):
@@ -1814,64 +1840,118 @@ class GatewayTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
     def test_raccoon_snapshot_rates_from_daily_credit_and_logs(self):
-        """FRA 双引擎下 matched_bill 永远为空，单价改由余额快照差分得到。
+        """FRA 双引擎下 matched_bill 永远为空，单价改由「限时积分已用」得到。
 
-        规则：只用「当天积分净减少」的账号；余额上涨（签到/充值）的账号排除；
-        多模型账号无法拆分积分，排除；分母只取快照窗口内的请求。
+        口径：限时池按日重置，`used` 就是当天真实扣费（余额差会被签到污染，
+        不能用）。分母只统计当天只跑一个模型的账号；多模型账号无法拆分。
         """
         import datetime as _dt
         tmp = Path(tempfile.mkdtemp())
         try:
             data = tmp / "data"
             data.mkdir()
-            (data / "credit-daily-2026-12-08.json").write_text(json.dumps({
-                "version": 2, "day": "2026-12-08",
-                "snapshots": {"xiaohuanxiong": {
-                    # 正常扣费：1000 → 900，花 100 点，窗口内 1M token
-                    "acc-spent": {"first": 1000, "latest": 900,
-                                  "firstAt": "2026-12-08T01:00:00.000Z",
-                                  "latestAt": "2026-12-08T09:00:00.000Z"},
-                    # 签到入账：余额上涨，必须排除
-                    "acc-checkin": {"first": 500, "latest": 800,
-                                    "firstAt": "2026-12-08T01:00:00.000Z",
-                                    "latestAt": "2026-12-08T09:00:00.000Z"},
-                    # 多模型账号：积分无法在模型间拆分，必须排除
-                    "acc-mixed": {"first": 1000, "latest": 900,
-                                  "firstAt": "2026-12-08T01:00:00.000Z",
-                                  "latestAt": "2026-12-08T09:00:00.000Z"},
-                }},
-                "tokens": {}}, ensure_ascii=False), encoding="utf-8")
             logs = []
-            for ts, acc, model, prompt in (
-                    ("2026-12-08T02:00:00.000Z", "acc-spent", "sn-qwen4-max", 400000),
-                    ("2026-12-08T03:00:00.000Z", "acc-spent", "sn-qwen4-max", 400000),
-                    ("2026-12-08T04:00:00.000Z", "acc-spent", "sn-qwen4-max", 200000),
-                    # 窗口外（latestAt 之后）：不能进分母
-                    ("2026-12-08T12:00:00.000Z", "acc-spent", "sn-qwen4-max", 5000000),
-                    ("2026-12-08T02:00:00.000Z", "acc-checkin", "sn-kimi-k3-1-pro", 1000000),
-                    ("2026-12-08T02:00:00.000Z", "acc-mixed", "sn-qwen4-max", 500000),
-                    ("2026-12-08T03:00:00.000Z", "acc-mixed", "sn-kimi-k3-1-pro", 500000)):
+            for ts, acc, model, prompt, cached in (
+                    # 单模型账号：未缓存 600k + 缓存 400k = 1M token
+                    ("2026-12-08T02:00:00.000Z", "acc-spent", "sn-qwen4-max",
+                     600000, 0),
+                    ("2026-12-08T03:00:00.000Z", "acc-spent", "sn-qwen4-max",
+                     400000, 400000),
+                    # 多模型账号：两个模型各占一半，必须排除
+                    ("2026-12-08T02:00:00.000Z", "acc-mixed", "sn-qwen4-max",
+                     500000, 0),
+                    ("2026-12-08T03:00:00.000Z", "acc-mixed", "sn-kimi-k3-1-pro",
+                     500000, 0)):
                 logs.append(json.dumps({
                     "ts": ts, "accountId": acc, "model": model, "status": 200,
-                    "promptTokens": prompt, "completionTokens": 0}))
+                    "promptTokens": prompt, "completionTokens": 0,
+                    "cachedTokens": cached}))
             (data / "request-log-2026-12-08.jsonl").write_text(
                 "\n".join(logs) + "\n", encoding="utf-8")
+
+            def fake_fetch(up, method, path, original, body, timeout):
+                # 只有 acc-spent 当天用了限时积分（100 点）；acc-mixed 的积分
+                # 无法在模型间拆分，代码应直接跳过它。
+                return {"data": {"quotas": [
+                    {"id": "acc-spent", "provider": "xiaohuanxiong",
+                     "quotas": {"限时积分": {"used": 100, "total": 300,
+                                             "remaining": 200}}},
+                    {"id": "acc-mixed", "provider": "xiaohuanxiong",
+                     "quotas": {"限时积分": {"used": 100, "total": 300,
+                                             "remaining": 200}}},
+                ]}}
+
             scope = isolated(
                 ROOT / "router.py",
-                {"_raccoon_snapshot_rates", "_raccoon_credit_daily_dir",
-                 "_raccoon_log_account_models", "_msg_tokens", "_known_num", "_iso_epoch"},
-                {"os": os, "json": json, "datetime": _dt.datetime})
+                {"_raccoon_snapshot_rates", "_raccoon_quota_pools",
+                 "_raccoon_credit_daily_dir", "_raccoon_log_account_models",
+                 "_msg_tokens", "_known_num", "_iso_epoch",
+                 "_raccoon_two_price_fit"},
+                {"os": os, "json": json, "log": lambda *a, **k: None,
+                 "_fra_fetch": fake_fetch,
+                 "RACCOON_FIT_MIN_ACCOUNTS": constant(
+                     ROOT / "router.py", "RACCOON_FIT_MIN_ACCOUNTS"),
+                 "RACCOON_FIT_MAX_REL_ERROR": constant(
+                     ROOT / "router.py", "RACCOON_FIT_MAX_REL_ERROR"),
+                 "RACCOON_FIT_MAX_BIAS": constant(
+                     ROOT / "router.py", "RACCOON_FIT_MAX_BIAS")})
             rates = scope["_raccoon_snapshot_rates"]({"data_dir": str(data)})
             self.assertIn("sn-qwen4-max", rates)
             slot = rates["sn-qwen4-max"]
-            # 100 点 ÷ 窗口内 1,000,000 token = 100 分/Mtok
+            # 100 点 ÷ 1,000,000 token = 100 分/Mtok
             self.assertAlmostEqual(slot["rate"], 100.0, places=6)
             self.assertEqual(slot["accounts"], 1)
             self.assertEqual(slot["tokens"], 1_000_000)
-            # 签到账号与多模型账号都不应贡献单价
-            self.assertNotIn("sn-kimi-k3-1-pro", rates)
+            self.assertAlmostEqual(slot["cache_share"], 0.4, places=6)
+            self.assertEqual(slot["cached"], 400_000)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_raccoon_two_price_fit_separates_cache_price(self):
+        """缓存与未缓存分开计价，且拟合质量差时必须作废。
+
+        小浣熊的限时积分消耗对「未缓存 token」和「缓存 token」是两套价，
+        实测约 15 倍差。只给综合单价会让余量预测随命中率摆动 3 倍。
+        """
+        scope = isolated(
+            ROOT / "router.py", {"_raccoon_two_price_fit"},
+            {"RACCOON_FIT_MIN_ACCOUNTS": constant(
+                ROOT / "router.py", "RACCOON_FIT_MIN_ACCOUNTS"),
+             "RACCOON_FIT_MAX_REL_ERROR": constant(
+                ROOT / "router.py", "RACCOON_FIT_MAX_REL_ERROR"),
+             "RACCOON_FIT_MAX_BIAS": constant(
+                ROOT / "router.py", "RACCOON_FIT_MAX_BIAS")})
+        fit = scope["_raccoon_two_price_fit"]
+        # 构造真实比例：未缓存 58 分/Mtok、缓存 7.3 分/Mtok（本机实测值）
+        miss_rate, cached_rate = 58e-6, 7.3e-6
+        points = []
+        for miss, cached in ((400_000, 1_740_000), (2_500_000, 4_510_000),
+                             (900_000, 5_340_000), (740_000, 8_680_000)):
+            points.append((miss, cached, miss_rate * miss + cached_rate * cached))
+        out = fit(points)
+        self.assertIsNotNone(out)
+        self.assertAlmostEqual(out["miss_rate"], 58.0, places=3)
+        self.assertAlmostEqual(out["cached_rate"], 7.3, places=3)
+        self.assertLess(out["fit_error"], 0.01)
+        self.assertEqual(out["fit_accounts"], 4)
+        # 账号不足 3 个解不出两个价格 → 不给分价
+        self.assertIsNone(fit(points[:2]))
+        # 一半以上账号混入**与 token 无关**的固定扣费（如按张计费的生图）
+        # → 两价格模型解释不了：中位残差和残差均值都会超标
+        polluted = [(m, c, u + 400.0) for m, c, u in points]
+        self.assertIsNone(fit(polluted))
+        # 单个账号混入大额对话外扣费也会被挡：该点的残差把均值拉偏。
+        # 这是保守行为——宁可只给综合单价，也不输出被带偏的分价。
+        self.assertIsNone(fit(points + [(100_000, 200_000, 900.0)]))
+        # 但真实数据里「一个账号偏 38%」仍应通过（残差均值只有 -7%）：
+        # 实测 5 个账号的 (未缓存, 缓存, 实扣)。
+        real = [(400381, 1740416, 58), (2499855, 4512384, 174),
+                (898629, 5344640, 94), (736221, 8684800, 100),
+                (195307, 5893888, 56)]
+        got = fit(real)
+        self.assertIsNotNone(got)
+        self.assertGreater(got["miss_rate"], got["cached_rate"])
+        self.assertLess(got["fit_error"], 0.10)
 
     def test_fra_logs_carry_link_key_but_no_fake_request_id(self):
         """FRA 日志没有上游请求 id；翻译层必须给本地关联键，且不得伪造 id。"""
