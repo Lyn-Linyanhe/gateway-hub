@@ -3186,6 +3186,12 @@ def _fra_accounts_to_overview(resp):
             continue
         meta = a.get("meta") or {}
         status = str(a.get("status") or "")
+        # deviceId / lastCheckin：FRA 2026-12-15 起在账号行顶层暴露（以前只放在
+        # 未对外返回的 meta 里，导致看板恒显示「未绑设备 / 未签到」）。这里优先
+        # 读顶层，meta 兜底兼容旧引擎。lastCheckin 是日期字符串，原样交给
+        # normalize_raccoon 与东八区今天比较 —— 不能在这里压成 bool。
+        device_id = str(a.get("deviceId") or meta.get("deviceId") or "").strip()
+        last_checkin = str(a.get("lastCheckin") or meta.get("lastCheckin") or "").strip()
         out.append({
             "uid": str(a.get("id") or ""),
             "nickname": a.get("label") or "",
@@ -3193,8 +3199,8 @@ def _fra_accounts_to_overview(resp):
             "disabled": not a.get("enabled", True) or status in ("credential_invalid", "disabled"),
             "paused": status == "cooldown",
             "credits": a.get("credits"),
-            "checked_in": bool(meta.get("lastCheckin")),
-            "device_bound": "bound" if str(meta.get("deviceId") or "").strip() else "unbound",
+            "checked_in": last_checkin,
+            "device_bound": "bound" if device_id else "unbound",
             "in_flight": None,
             "realm": "cn",
         })

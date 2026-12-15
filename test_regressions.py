@@ -5585,17 +5585,26 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
              "meta": {"deviceId": "dev-abc", "lastCheckin": "2026-12-09"}},
             {"id": "acct-2", "provider": "xiaohuanxiong", "status": "credential_invalid",
              "enabled": True, "label": "小浣熊 B", "credits": None, "meta": {}},
+            {"id": "acct-3", "provider": "xiaohuanxiong", "status": "valid",
+             "enabled": True, "label": "小浣熊 C", "deviceId": "dev-def",
+             "lastCheckin": "2026-12-15"},
             {"id": "kilo-1", "provider": "kilo-free", "status": "valid", "enabled": True},
         ]}}
         out = scope["_fra_accounts_to_overview"](resp)
         rows = out["accounts"]
-        self.assertEqual(len(rows), 2, "非小浣熊渠道必须被过滤")
+        self.assertEqual(len(rows), 3, "非小浣熊渠道必须被过滤")
         a = rows[0]
         self.assertEqual(a["uid"], "acct-1")
         self.assertEqual(a["credits"], 3873)
         self.assertFalse(a["disabled"])
-        self.assertTrue(a["checked_in"])
+        # 必须是日期字符串：normalize_raccoon 拿它和「东八区今天」比较，
+        # 压成 bool 会让 checked_in 恒为 false（2026-12-15 修复的显示 bug）。
+        self.assertEqual(a["checked_in"], "2026-12-09")
         self.assertEqual(a["device_bound"], "bound")
+        # 顶层字段（FRA 2026-12-15 起）优先于 meta
+        c = rows[2]
+        self.assertEqual(c["device_bound"], "bound")
+        self.assertEqual(c["checked_in"], "2026-12-15")
         b = rows[1]
         self.assertTrue(b["disabled"], "credential_invalid 不参与调度")
         self.assertEqual(b["device_bound"], "unbound")
