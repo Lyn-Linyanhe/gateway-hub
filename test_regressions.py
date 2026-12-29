@@ -6235,5 +6235,35 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         self.assertEqual((job["ok"], job["failed"], job["skipped"]), (2, 1, 1))
         self.assertTrue(any("u3: manual" in line for line in job["details"]))
 
+    def test_a2a_trae_model_map_and_account_translation(self):
+        """Agent2API 的 Trae 模型/账号要能映射回网关原有形状。"""
+        scope = isolated(
+            ROOT / "router.py",
+            {"_a2a_map_model_rows", "_a2a_accounts"},
+            {"_a2a_fetch": lambda up, method, path, body=None, timeout=15: (
+                {"data": {"accounts": [{
+                    "provider": "trae", "id": "trae-account-1",
+                    "uid": "3735521461534795", "name": "Trae 534795",
+                    "displayName": "Trae 534795", "enabled": True,
+                    "available": True, "checkedInToday": False,
+                }]}} if path == "/api/accounts" else {
+                    "data": {"dailyBurn": {
+                        "trae-account-1": {"currentBalance": 2415.77}}}}
+            )})
+        mapped = scope["_a2a_map_model_rows"](
+            {"model_map": {"deepseek-v4.1-flash": "DeepSeek-V4.1-Flash",
+                           "deepseek-v4.1-flash-1214": "DeepSeek-V4.1-Flash-1214"}},
+            [{"id": "deepseek-v4.1-flash"}, {"id": "other"},
+             {"id": "deepseek-v4.1-flash-1214"}])
+        self.assertEqual([r["id"] for r in mapped],
+                         ["DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash-1214"])
+        accounts = scope["_a2a_accounts"]({"base_url": "http://x", "api_key": "k"})
+        self.assertEqual(len(accounts), 1)
+        a = accounts[0]
+        self.assertEqual(a["uid"], "3735521461534795")
+        self.assertEqual(a["status"], "ready")
+        self.assertEqual(a["credits"]["remain"], 2415.77)
+        self.assertEqual(a["account"]["username"], "Trae 534795")
+
 if __name__ == '__main__':
     unittest.main()

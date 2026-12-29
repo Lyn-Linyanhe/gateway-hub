@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.14.1 · 2026-12-29
+
+### 新功能
+
+- **Trae 接入 Agent2API**：网关新增 `engine_kind: "a2a"` 适配层，Trae 的模型目录、账号列表和余额快照从 Agent2API 读取，并通过 `model_map` 把 Agent2API 的 `deepseek-v4.1-flash*` 映射回旧客户端使用的 `DeepSeek-V4.1-Flash*` 名称。Agent2API 管理接口访问控制开启后，网关用 API Key 即可读取 `/api/accounts` 与 `/api/accounts/usage/snapshot`；Trae 旧引擎已停止，凭证由 Agent2API 单边持有。
+
 ## v1.14.0 · 2026-12-29
 
 ### 新功能

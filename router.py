@@ -576,6 +576,8 @@ def upstream_rows(up):
             rows = [m for m in (data.get("data") or []) if m.get("id")]
             if _fra_is_engine(up):
                 rows = _fra_filter_model_rows(rows)
+            elif _a2a_is_engine(up):
+                rows = _a2a_map_model_rows(up, rows)
     except Exception as exc:
         log(f"models[{up['name']}] 上游不可用: {type(exc).__name__}: {exc}")
         rows = None
@@ -3867,6 +3869,115 @@ def _r2h_engine_request(up, method, path, body=None, auth="auto", timeout=15):
     return translator(raw)
 
 
+def _a2a_is_engine(up):
+    return str(up.get("engine_kind") or "").strip().lower() == "a2a"
+
+
+def _a2a_headers(up):
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
+    key = (up.get("api_key") or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    return headers
+
+
+def _a2a_fetch(up, method, path, body=None, timeout=15):
+    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(
+        up["base_url"].rstrip("/") + path, data=payload,
+        headers=_a2a_headers(up), method=method)
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace").strip()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        _http_error_detail(exc, 64 * 1024)
+        raise
+
+
+def _a2a_map_model_rows(up, rows):
+    """Agent2API 的模型 id 映射回网关沿用的公开名（兼容旧 Trae 客户端）。
+
+    model_map 非空时同时充当可见模型白名单：Agent2API 用管理员 Key 才能读账号，
+    而管理员 Key 会暴露全部模型；网关这里只保留映射表里的模型。
+    """
+    mapping = up.get("model_map")
+    if not isinstance(mapping, dict):
+        return rows
+    if not mapping:
+        return rows
+    out = []
+    for row in rows or []:
+        if not isinstance(row, dict):
+            continue
+        mid = str(row.get("id") or "")
+        if mid in mapping:
+            row = dict(row)
+            row["id"] = str(mapping[mid])
+            out.append(row)
+    return out
+
+
+def _a2a_accounts(up, timeout=15):
+    """Agent2API /api/accounts + usage snapshot → 旧 Trae 引擎 /accounts 形状。"""
+    try:
+        data = _a2a_fetch(up, "GET", "/api/accounts", None, timeout)
+    except Exception:
+        return []
+    accounts = ((data.get("data") or {}).get("accounts") if isinstance(data, dict) else None) or []
+    balances = {}
+    try:
+        snap = _a2a_fetch(up, "GET", "/api/accounts/usage/snapshot", None, timeout)
+        burn = ((snap.get("data") or {}).get("dailyBurn") if isinstance(snap, dict) else None) or {}
+        for aid, row in burn.items():
+            if isinstance(row, dict) and row.get("currentBalance") is not None:
+                balances[str(aid)] = row.get("currentBalance")
+    except Exception:
+        pass
+    out = []
+    for a in accounts:
+        if not isinstance(a, dict) or str(a.get("provider") or "") != "trae":
+            continue
+        aid = str(a.get("id") or "")
+        uid = str(a.get("uid") or aid)
+        ok = bool(a.get("enabled")) and bool(a.get("available", True))
+        remain = balances.get(aid)
+        out.append({
+            "uid": uid,
+            "uidHash": uid,
+            "name": a.get("displayName") or a.get("name") or uid,
+            "enabled": ok,
+            "status": "ready" if ok else "disabled",
+            "realm": "cn",
+            "realmName": "国内版",
+            "account": {"username": a.get("displayName") or a.get("name") or uid},
+            "credits": {
+                "remain": remain,
+                "limit": None,
+                "plan": "",
+                "checked_in": bool(a.get("checkedInToday")),
+            },
+            "inflight": 0,
+        })
+    return out
+
+
+def _a2a_engine_request(up, method, path, body=None, auth="auto", timeout=15):
+    bare = (path or "").split("?", 1)[0]
+    if bare == "/accounts":
+        return {"accounts": _a2a_accounts(up, timeout)}
+    if bare == "/accounts/credits":
+        # Agent2API 的余额刷新由 usage snapshot 定时刷新，不需要旧引擎的同步 POST。
+        return {"ok": True, "skipped": True}
+    if bare == "/accounts/checkin":
+        return {"ok": False, "error": "Agent2API Trae 签到接口尚未接入网关"}
+    if bare.startswith("/usage/recent"):
+        return {"rows": []}
+    if bare.startswith("/tasks"):
+        return {"ok": True, "tasks": []}
+    return {}
+
+
 def engine_request(up, method, path, body=None, auth="auto", timeout=15):
     """对引擎发管理请求。auth: panel（hub 面板）/ bearer（引擎 API Key）/
     none（Buddy2api 本地免鉴权）/ auto。
@@ -3879,6 +3990,8 @@ def engine_request(up, method, path, body=None, auth="auto", timeout=15):
         return _fra_engine_request(up, method, path, body, auth, timeout)
     if _r2h_is_engine(up):
         return _r2h_engine_request(up, method, path, body, auth, timeout)
+    if _a2a_is_engine(up):
+        return _a2a_engine_request(up, method, path, body, auth, timeout)
     kind = auth
     if kind == "auto":
         kind = "none" if up.get("admin_kind") == "open" else "panel"
@@ -10276,7 +10389,7 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 
 
 def _warn_codearts_workbuddy_auth_drift():
