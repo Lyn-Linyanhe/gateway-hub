@@ -10276,7 +10276,7 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-VERSION = "1.13.1"
+VERSION = "1.14.0"
 
 
 def _warn_codearts_workbuddy_auth_drift():

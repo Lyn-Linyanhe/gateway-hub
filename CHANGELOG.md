@@ -1,9 +1,11 @@
 # Changelog
 
-## Unreleased
+## v1.14.0 · 2026-12-29
 
 ### 新功能
 
+- **小浣熊切换到 raccoon2api-hub（r2h）**：新增 `engine_kind: "r2h"` 适配层，把网关内部的 `/panel/api/*` 请求翻译到 r2h 的 `/admin/*`（overview / points / usage / requests / checkin / keepalive / scan / import / OAuth），健康检查走 `/health`，管理写请求自动带 `X-Raccoon-Admin`，签到结果支持 `manual` 标签。生图继续走 xhx2api `media_base_url`，不影响现有媒体链路。
+- **用量页参考成本总额**：按官方价参考计算当前筛选内总成本与覆盖率，逐模型汇总增加合计行；Trae 的缓存命中按同账号、同 system 前缀、`n_msgs`/`prompt_tokens` 严格递增且间隔 ≤30 分钟的会话连续性推算（`cache_source=inferred_session`），上游真实缓存字段优先；同时修正 Trae 数值状态码、`priced=false` 时成本未知的口径。
 - 官方倍率支持「本地推算缓存」：Trae 的 SOLO 通道不透传缓存字段，`cached_tokens` 恒为 0，直接按官方三档价重算会把成本按全价算、倍率压低两个数量级（实测 0.0013，真值约 0.015）。新增 `_infer_cache_tokens()`：同一 system 提示下 `n_msgs` 严格递增、`prompt_tokens` 递增、且两次请求相隔 ≤30 分钟即判定为续聊，上一轮 prompt 视为可复用前缀。仅在上游「全 0 命中」且识别到 ≥3 对续聊时启用，输出 `cache_source=inferred_session` 与 `inferred_pairs`，看板标注「（推算）」并在悬停说明推算依据；上游真报了缓存时不覆盖。
 - 官方倍率查表改为大小写不敏感：Trae 用 `DeepSeek-V4.1-Flash`、WorkBuddy 用 `deepseek-v4.1-flash`，同一模型不再因写法差异漏配倍率。Trae 的行 `credit_reported=false` 是常态（无逐请求扣费），官方倍率只需要 token 结构，因此不再按 credit 过滤样本。
 - 缓存未知时如实标注：小浣熊账单行没有 `cached_tokens` 字段（`None`，不是 0），也没有 `n_msgs`/`system_sha` 可推算。这种情况输出 `cache_source=unknown`，官方成本按全部未命中计价（高估），看板标「缓存未知（下界）」，不把它当成实测零命中。
