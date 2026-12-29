@@ -522,6 +522,12 @@ def save_config():
 _catalog_lock = threading.Lock()
 _catalog_cache = {}  # name -> (epoch, entries)
 
+# 全量历史用量读取很重（WorkBuddy 分段日志约 25k 行/区，首次十几秒）；
+# 成功结果缓存 5 分钟，避免每次点「刷新」都重新扫全部引擎日志。
+_usage_all_lock = threading.Lock()
+_usage_all_cache = {"ts": 0.0, "data": None}
+_USAGE_ALL_TTL = 300.0
+
 
 def upstream_rows(up):
     """拉取单个上游的 /v1/models 完整行（含 credits/price_factor 等字段），带 15s 缓存。"""
@@ -530,6 +536,7 @@ def upstream_rows(up):
         hit = _catalog_cache.get(up["name"])
         if hit and now - hit[0] < 15:
             return hit[1]
+    stale = hit[1] if hit else None
     try:
         if up["name"] == "workbuddy":
             # workbuddy 按分区各拉一份再并集：realm=all 的合并目录会漏模型
@@ -575,6 +582,11 @@ def upstream_rows(up):
     if rows is not None:
         with _catalog_lock:
             _catalog_cache[up["name"]] = (now, rows)
+    elif stale is not None:
+        # 上游目录拉取失败（引擎忙时 /v1/models 可能 10s 超时）：沿用上一次成功
+        # 拉到的目录。否则 public_catalog 里整段模型消失，resolve_model 会把
+        # 已存在的模型误判成「未知模型」直接 400。
+        return stale
     return rows
 
 
@@ -1894,6 +1906,8 @@ def _health_request(up):
         path = "/health"
     elif name == "raccoon" and _fra_is_engine(up):
         path = "/api/status"
+    elif name == "raccoon" and str(up.get("engine_kind") or "").strip().lower() == "r2h":
+        path = "/health"
     elif name in ("raccoon", "codearts"):
         path = "/healthz"
     else:
@@ -3203,6 +3217,11 @@ def _fra_accounts_to_overview(resp):
             "device_bound": "bound" if device_id else "unbound",
             "in_flight": None,
             "realm": "cn",
+            # 凭据状态：FRA 的 locallyExpired 表示 access/refresh 都已过期，
+            # lastRefreshError 是刷新失败原因。看板据此标「凭证已过期」。
+            "status": status,
+            "locally_expired": bool(a.get("locallyExpired")),
+            "refresh_error": str((a.get("lastRefreshError") or {}).get("message") or "")[:200],
         })
     return {"accounts": out}
 
@@ -3501,6 +3520,353 @@ def _fra_merge_credits(up, accounts, timeout):
             row["credits"] = q.get("credits")
 
 
+# ---------------------------------------------------------------------------
+# raccoon2api-hub（r2h）适配层。
+#
+# 网关内部仍按 xhx2api 的 /panel/api/* 形状调用，r2h 的原生管理接口是
+# /admin/*，且响应形状与 FRA/xhx2api 不同；和 FRA 一样在这里统一翻译，
+# 调用方无需感知引擎差异。
+# ---------------------------------------------------------------------------
+
+def _r2h_is_engine(up):
+    return str(up.get("engine_kind") or "").strip().lower() == "r2h"
+
+
+def _r2h_num(value):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _r2h_account_credits(account):
+    credits = account.get("credits") if isinstance(account, dict) else None
+    if isinstance(credits, dict):
+        return _r2h_num(credits.get("remain")), credits
+    return _r2h_num(credits), {}
+
+
+def _r2h_accounts_to_overview(resp):
+    """r2h /admin/accounts 的账号行 → xhx2api /panel/api/overview 形状。"""
+    rows = (resp or {}).get("accounts") or []
+    out = []
+    for a in rows:
+        if not isinstance(a, dict):
+            continue
+        remain, credits = _r2h_account_credits(a)
+        checkin = a.get("checkin") if isinstance(a.get("checkin"), dict) else {}
+        checked_at = str(checkin.get("checked_at") or "")
+        checked_in = checked_at[:10] if checkin.get("ok") and checked_at else ""
+        if not checked_in and a.get("checked_in"):
+            checked_in = str(a.get("checked_in"))[:10]
+        device = str(a.get("device_bound") or "").strip()
+        if device not in ("bound", "unbound"):
+            device = "bound" if a.get("client_device_id") else "unbound"
+        needs_relogin = bool(a.get("needs_relogin") or a.get("session_capped"))
+        disabled = bool(a.get("disabled")) or needs_relogin
+        paused = bool(a.get("cooling") or a.get("restricted"))
+        status = "credential_invalid" if needs_relogin else (
+            "disabled" if disabled else "valid")
+        out.append({
+            "uid": str(a.get("uid") or ""),
+            "nickname": a.get("nickname") or "",
+            "disabled": disabled,
+            "paused": paused,
+            "credits": remain,
+            "checked_in": checked_in,
+            "device_bound": device,
+            "in_flight": a.get("active_concurrent"),
+            "realm": "cn",
+            "status": status,
+            "locally_expired": needs_relogin,
+            "refresh_error": str(a.get("last_error") or a.get("reason") or "")[:200]
+                             if needs_relogin else "",
+        })
+    return {"accounts": out}
+
+
+def _r2h_accounts_to_points(resp):
+    """r2h /admin/accounts → xhx2api /panel/api/points 形状。"""
+    rows = (resp or {}).get("accounts") or []
+    out = []
+    for a in rows:
+        if not isinstance(a, dict):
+            continue
+        remain, credits = _r2h_account_credits(a)
+        expire_at = credits.get("expire_at")
+        expiring = credits.get("expiring")
+        audit = {}
+        if expire_at:
+            audit["expire"] = _r2h_num(expire_at) or expire_at
+        if expiring is not None:
+            audit["expire_points"] = _r2h_num(expiring)
+        out.append({
+            "uid": str(a.get("uid") or ""),
+            "remain": remain,
+            "expires_at": expire_at,
+            "spent_7d": None,
+            "audit": audit,
+        })
+    return {"accounts": out, "audit": []}
+
+
+def _r2h_usage_rows_raw(resp):
+    return (resp or {}).get("rows") or []
+
+
+def _r2h_usage_day(resp):
+    """r2h /admin/usage 的逐条流水 → xhx2api /panel/api/usage 的日粒度形状。"""
+    rows = _r2h_usage_rows_raw(resp)
+    days = {}
+    totals = {"prompt_tokens": 0.0, "completion_tokens": 0.0, "total_tokens": 0.0}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        ts = _r2h_num(r.get("ts")) or 0.0
+        if ts > 1e12:
+            ts /= 1000.0
+        if ts <= 0:
+            continue
+        day = time.strftime("%Y-%m-%d", time.localtime(ts))
+        usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+        prompt = _r2h_num(usage.get("prompt_tokens")) or 0.0
+        completion = _r2h_num(usage.get("completion_tokens")) or 0.0
+        total = _r2h_num(usage.get("total_tokens")) or (prompt + completion)
+        slot = days.setdefault(day, {
+            "date": day, "requests": 0, "prompt_tokens": 0.0,
+            "completion_tokens": 0.0, "total_tokens": 0.0})
+        slot["requests"] += 1
+        slot["prompt_tokens"] += prompt
+        slot["completion_tokens"] += completion
+        slot["total_tokens"] += total
+        totals["prompt_tokens"] += prompt
+        totals["completion_tokens"] += completion
+        totals["total_tokens"] += total
+    return {
+        "days": [days[k] for k in sorted(days)],
+        "prompt_tokens": totals["prompt_tokens"],
+        "completion_tokens": totals["completion_tokens"],
+        "total_tokens": totals["total_tokens"],
+        "requests": len(rows),
+        "granularity": "daily",
+    }
+
+
+def _r2h_usage_to_requests(resp):
+    """r2h /admin/usage → xhx2api /panel/api/requests 与网关用量事件。"""
+    rows = _r2h_usage_rows_raw(resp)
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        ts = _r2h_num(r.get("ts")) or 0.0
+        if ts > 1e12:
+            ts /= 1000.0
+        iso = (time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+               if ts > 0 else "")
+        usage = r.get("usage") if isinstance(r.get("usage"), dict) else {}
+        prompt = _r2h_num(usage.get("prompt_tokens"))
+        completion = _r2h_num(usage.get("completion_tokens"))
+        total = _r2h_num(usage.get("total_tokens"))
+        if total is None and prompt is not None:
+            total = prompt + (completion or 0.0)
+        details = usage.get("prompt_tokens_details") if isinstance(
+            usage.get("prompt_tokens_details"), dict) else {}
+        cached = _r2h_num(details.get("cached_tokens"))
+        account = str(r.get("account") or "")
+        kind = str(r.get("kind") or "chat")
+        path = "/v1/chat/completions" if kind == "chat" else (
+            "/v1/messages" if kind == "messages" else "/v1/images/generations")
+        status = r.get("status")
+        error = r.get("error") or ""
+        row = {
+            "id": "",
+            "link_key": "",
+            "time": iso,
+            "ts": int(ts * 1000) if ts > 0 else 0,
+            "uid": account,
+            "account": account,
+            "model": r.get("model") or "",
+            "path": path,
+            "status": status,
+            "prompt_tokens": int(prompt) if prompt is not None else None,
+            "completion_tokens": int(completion) if completion is not None else None,
+            "total_tokens": int(total) if total is not None else None,
+            "cached_tokens": int(cached) if cached is not None else None,
+            "cached_reported": cached is not None,
+            "duration_ms": r.get("elapsed_ms"),
+            "error_kind": str(error) or None,
+            "credit": None,
+            "stream": bool(r.get("stream")),
+        }
+        out.append(row)
+    return {"events": out, "requests": out}
+
+
+def _r2h_checkin_to_job(resp):
+    """r2h 签到结果 → 网关期望的 JobResult（ok/failed/skipped 计数）。"""
+    resp = resp if isinstance(resp, dict) else {}
+    rows = resp.get("results") if isinstance(resp.get("results"), list) else []
+    if not rows:
+        if resp.get("skipped"):
+            return {"ok": 0, "failed": 0, "skipped": 1,
+                    "details": [str(resp.get("message") or "签到已跳过")],
+                    "job": "checkin", "results": []}
+        return {"ok": 0, "failed": 0, "skipped": 0, "details": [],
+                "job": "checkin", "results": []}
+    ok = failed = skipped = 0
+    details = []
+    out_rows = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        uid = str(r.get("uid") or "")
+        status = str(r.get("status") or "").strip().lower()
+        message = str(r.get("message") or "")
+        if status in ("ok", "already", "claimed", "checked-in", "checked_in"):
+            ok += 1
+            tag = "ok"
+        elif status == "manual":
+            skipped += 1
+            tag = "manual"
+        elif status in ("skipped", "pending", "unbound", "ineligible"):
+            skipped += 1
+            tag = status if status in ("pending", "unbound", "ineligible") else "ineligible"
+        else:
+            failed += 1
+            tag = "failed"
+        details.append(("%s: %s %s" % (uid, tag, message)).strip())
+        out_rows.append({"uid": uid, "status": status, "message": message,
+                         "points": r.get("points") if r.get("points") is not None
+                                   else r.get("credits")})
+    return {"ok": ok, "failed": failed, "skipped": skipped,
+            "details": details, "job": "checkin", "results": out_rows}
+
+
+def _r2h_keepalive_to_job(resp):
+    resp = resp if isinstance(resp, dict) else {}
+    refreshed = int(resp.get("refreshed") or 0)
+    failed = int(resp.get("failed") or 0)
+    details = ["%s: %s" % (e.get("uid") or e.get("label") or "?",
+                           e.get("message") or e.get("kind") or "failed")
+               for e in (resp.get("errors") or []) if isinstance(e, dict)]
+    return {"ok": refreshed, "failed": failed, "skipped": 0,
+            "details": details, "job": "keepalive",
+            "message": resp.get("message") or ""}
+
+
+def _r2h_desktop_import_to_gateway(resp):
+    resp = resp if isinstance(resp, dict) else {}
+    imported = resp.get("imported")
+    count = imported if isinstance(imported, int) else (
+        len(imported) if isinstance(imported, list) else 0)
+    results = []
+    if isinstance(imported, list):
+        for item in imported:
+            if isinstance(item, dict):
+                results.append({"path": item.get("path") or item.get("uid") or "",
+                                "ok": True, "message": "已导入"})
+    for err in (resp.get("errors") or []):
+        if isinstance(err, dict):
+            results.append({"path": err.get("path") or "", "ok": False,
+                            "message": str(err.get("error") or "")[:200]})
+    return {"ok": count > 0, "imported": count, "results": results,
+            "error": resp.get("message") or ""}
+
+
+def _r2h_oauth_start_to_gateway(resp):
+    resp = resp if isinstance(resp, dict) else {}
+    return {"id": str(resp.get("session_id") or ""),
+            "url": str(resp.get("auth_url") or ""),
+            "expires_in": resp.get("expires_in")}
+
+
+def _r2h_oauth_poll_to_gateway(resp):
+    resp = resp if isinstance(resp, dict) else {}
+    status = str(resp.get("status") or "")
+    return {"done": status in ("done", "error"),
+            "status": status, "message": str(resp.get("message") or ""),
+            "account": resp.get("account")}
+
+
+_R2H_ENDPOINTS = {
+    "/panel/api/overview": ("/admin/accounts", _r2h_accounts_to_overview),
+    "/panel/api/points": ("/admin/accounts", _r2h_accounts_to_points),
+    "/panel/api/usage": ("/admin/usage?limit=2000", _r2h_usage_day),
+    "/panel/api/requests": ("/admin/usage", _r2h_usage_to_requests),
+    "/panel/api/balance_all": ("/admin/accounts", _r2h_accounts_to_points),
+    "/panel/api/checkin_all": ("/admin/accounts/checkin", _r2h_checkin_to_job),
+    "/panel/api/keepalive_all": ("/admin/keepalive", _r2h_keepalive_to_job),
+    "/panel/api/accounts/scan": ("/admin/desktop/scan", None),
+    "/panel/api/accounts/scan/import": ("/admin/desktop/import",
+                                        _r2h_desktop_import_to_gateway),
+    "/panel/api/login/device/start": ("/admin/accounts/oauth/start",
+                                       _r2h_oauth_start_to_gateway),
+    "/panel/api/login/device/poll": ("/admin/accounts/oauth/poll",
+                                      _r2h_oauth_poll_to_gateway),
+}
+
+
+def _r2h_map_path(path):
+    if not path:
+        return None
+    bare = path.split("?", 1)[0]
+    if bare in _R2H_ENDPOINTS:
+        return _R2H_ENDPOINTS[bare]
+    if bare.startswith("/panel/api/accounts/") and bare.endswith("/bills"):
+        return ("", None)
+    return None
+
+
+def _r2h_fetch(up, method, r2h_path, original_path, body, timeout):
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    fixed = up.get("headers")
+    if isinstance(fixed, dict):
+        for name, value in fixed.items():
+            if isinstance(name, str) and name and isinstance(value, str):
+                headers[name] = value
+    key = (up.get("admin_api_key") or up.get("api_key") or "").strip()
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    if str(method or "").upper() == "POST":
+        # r2h 管理面写操作要求防跨站表单头；网关是本地受信调用方。
+        headers.setdefault("X-Raccoon-Admin", "1")
+    query = ""
+    if "?" in r2h_path:
+        _, _, query = r2h_path.partition("?")
+        r2h_path = r2h_path.split("?", 1)[0]
+    elif "?" in original_path:
+        query = original_path.split("?", 1)[1]
+    payload = json.dumps(body).encode("utf-8") if body is not None else None
+    url = up["base_url"].rstrip("/") + r2h_path
+    if query:
+        url += "?" + query
+    req = urllib.request.Request(url, data=payload, headers=headers, method=method)
+    try:
+        with _urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace").strip()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        _http_error_detail(exc, 64 * 1024)
+        raise
+
+
+def _r2h_engine_request(up, method, path, body=None, auth="auto", timeout=15):
+    mapped = _r2h_map_path(path)
+    if mapped is None:
+        return {}
+    r2h_path, translator = mapped
+    if not r2h_path:
+        # 逐账号账单在 r2h 没有逐请求积分，回空结构而不是抛错。
+        if "/bills" in path:
+            return {"bills": [], "items": []}
+        return {}
+    raw = _r2h_fetch(up, method, r2h_path, path, body, timeout)
+    if translator is None:
+        return raw
+    return translator(raw)
+
+
 def engine_request(up, method, path, body=None, auth="auto", timeout=15):
     """对引擎发管理请求。auth: panel（hub 面板）/ bearer（引擎 API Key）/
     none（Buddy2api 本地免鉴权）/ auto。
@@ -3511,6 +3877,8 @@ def engine_request(up, method, path, body=None, auth="auto", timeout=15):
     """
     if _fra_is_engine(up):
         return _fra_engine_request(up, method, path, body, auth, timeout)
+    if _r2h_is_engine(up):
+        return _r2h_engine_request(up, method, path, body, auth, timeout)
     kind = auth
     if kind == "auto":
         kind = "none" if up.get("admin_kind") == "open" else "panel"
@@ -3567,6 +3935,65 @@ def _known_num(v):
     if n != n or n in (float("inf"), float("-inf")):
         return None
     return n
+
+
+#: 传输层瞬时失败的特征（连接被掐、TLS 握手中断、DNS/超时）。
+#: 这些**不是**账号问题：引擎的 charge_account() 把「上游连接抖一下」也写进
+#: lastError（见 workbuddy2api-hub/wb_proxy.py 的 is_transient 分支），网关若
+#: 原样当成「账号异常」，账号页会挂一串桔色标签，而号本身余额、签到、请求全正常。
+#: 2026-12-16 实测：三个 WB 号因为后台刷积分时被上游掐断连接而长期挂「账号异常」。
+_TRANSIENT_ERROR_RE = re.compile(
+    r"(?i)connection:|RemoteDisconnected|ConnectionReset|Connection\s+aborted|"
+    r"Remote end closed connection|URLError|Errno\s*(?:10054|10053|10060|10061|11001|111|113)|"
+    r"UNEXPECTED_EOF|EOF occurred|IncompleteRead|Read timed out|"
+    r"timed?\s*out|timeout|Connection refused|Name or service not known|"
+    r"Max retries exceeded|SSLError|SSLEOFError"
+)
+
+#: 凭证/额度语义的特征：命中它就绝不能判成瞬时（否则把真失效的号洗白）。
+#: 数字只认「HTTP 4xx」与裸 401/403：传输层文案自带 WinSock 错误码
+#: （Errno 10054/10061/11001…），宽泛的 4xx 数字会把它们误判成凭证问题。
+_CREDENTIAL_ERROR_RE = re.compile(
+    r"(?i)HTTP\s*4\d\d|(?<!\d)40[13](?!\d)|invalid_grant|invalid_token|Unauthorized|"
+    r"登录已过期|重新登录|重新扫码|吊销|revoked|额度|配额|6004|限流|throttl|"
+    r"stream limit|rate limit|banned|封禁"
+)
+
+
+def split_engine_error(text):
+    """把引擎的 lastError 拆成 (真异常, 瞬时网络错误)。
+
+    只在「整条文案都是传输层失败」时判瞬时；文案里只要带凭证/额度/限流语义
+    （哪怕同时也有连接字样），一律按真异常返回——宁可多报，不可把失效账号洗白。
+    """
+    msg = str(text or "").strip()[:200]
+    if not msg:
+        return None, None
+    if _TRANSIENT_ERROR_RE.search(msg) and not _CREDENTIAL_ERROR_RE.search(msg):
+        return None, msg
+    return msg, None
+
+
+def note_daily_chat_failure(row, message, at=None):
+    """把一次每日活跃对话失败写进账号行。
+
+    网页通道的 SSL 握手超时/连接被掐是网络问题，不是账号异常；并到
+    transient_error 里让面板按「网络抖动」展示。真正的业务失败仍留在
+    daily_chat_error，继续参与异常计数。
+    """
+    msg = str(message or "")[:240]
+    _err, _transient = split_engine_error(msg)
+    if _transient:
+        prev = row.get("transient_error")
+        # 引擎文案本身已带「每日活跃对话未完成」时不再加前缀，避免重复。
+        prefix = "" if "每日活跃对话" in _transient else "每日活跃对话："
+        row["transient_error"] = (
+            (prev + "；" if prev else "") + prefix + _transient
+        )[:240]
+    else:
+        row["daily_chat_error"] = msg
+        if at is not None:
+            row["daily_chat_error_at"] = at
 
 
 def _epoch_seconds(value):
@@ -3635,6 +4062,27 @@ def normalize_wb(a):
     # 否则 09:00 已签到、但余额快照停在 04:00 的号会一直被列为「待签」。
     checked_in = bool(ck.get("today_checked_in")) or last_ci.startswith(today)
     realm = a.get("realm")
+    model_cooldowns = []
+    for item in a.get("modelCooldowns") or []:
+        if not isinstance(item, dict):
+            continue
+        model = str(item.get("model") or "").strip()
+        if not model:
+            continue
+        model_cooldowns.append({
+            "model": model,
+            "expires_at": _epoch_seconds(item.get("expiresAt")),
+        })
+    _wb_err = split_engine_error(a.get("lastError"))
+    # 6004「频率限制」是模型级冷却，不是账号故障：账号还能用其它模型。
+    # 这类 lastError 不能进入「账号异常」队列（否则会把健康的号标红，
+    # 并引导用户去做无用的重连/加号）。只在模型冷却表里展示。
+    if (_wb_err[0] and "model throttled" in _wb_err[0].lower()
+            and model_cooldowns
+            and not any(a.get(k) for k in (
+                "needRelogin", "tokenExpired", "authFailed401",
+                "accountBanned", "refreshRevoked", "inCooldown", "cooldownFor"))):
+        _wb_err = (None, _wb_err[1])
     return {
         "uid": a.get("uid"),
         "name": a.get("nickname") or (a.get("uid") or "")[:8],
@@ -3658,9 +4106,12 @@ def normalize_wb(a):
         # lastError=最近一次失败；modelCaps=6004 配额耗尽（含上游给的恢复墙钟，
         # 跨重启成立）；disabledModels=面板手动禁用的模型。之前全被丢掉，
         # 账号页看不到任何异常标记。
-        "last_error": (str(a.get("lastError") or "").strip()[:200] or None),
+        # 传输层瞬时失败单列：看板不再把它当「账号异常」（见 split_engine_error）。
+        "last_error": _wb_err[0],
+        "transient_error": _wb_err[1],
         "cooldown_until": _known_num(a.get("cooldownUntil")),
         "model_caps": a.get("modelCaps") if isinstance(a.get("modelCaps"), dict) else {},
+        "model_cooldowns": model_cooldowns,
         "disabled_models": [str(m) for m in (a.get("disabledModels") or [])],
     }
 
@@ -3753,6 +4204,9 @@ def normalize_raccoon(a):
     device_bound = str(a.get("device_bound") or "").strip()
     if device_bound not in ("bound", "unbound"):
         device_bound = ""
+    # 凭证已过期的号还能列出来，但不能参与签到/调度，也不能显示成「待签」。
+    expired = bool(a.get("locally_expired")) or str(a.get("status") or "") in (
+        "credential_invalid", "expired")
     return {
         "uid": uid,
         "name": a.get("nickname") or (uid[:8] if uid else "?"),
@@ -3763,7 +4217,11 @@ def normalize_raccoon(a):
         "pct": "",
         "checked_in": checked_in,
         # 未绑可信设备时上游不发每日积分且 checkin_all 恒跳过，不标成可「待签」。
-        "can_checkin": bool(enabled and not checked_in and device_bound != "unbound"),
+        "can_checkin": bool(enabled and not checked_in and device_bound != "unbound"
+                            and not expired),
+        "account_status": "expired" if expired else None,
+        "last_error": ((a.get("refresh_error") or "凭据已过期，请重新登录")
+                       if expired else None),
         "device_bound": device_bound,
         "can_daily_chat": None,
         "realm": a.get("realm") if a.get("realm") in ("cn", "intl") else None,
@@ -3788,6 +4246,14 @@ def normalize_trae(a):
     realm = a.get("realm") if a.get("realm") in ("cn", "intl") else None
     realm_name = a.get("realmName") or ("国内版" if realm == "cn" else
                                         ("国际版" if realm == "intl" else ""))
+    _trae_err = split_engine_error(a.get("lastError"))
+    _trae_note = None
+    if (_trae_err[0] and status == "ready" and not a.get("cooldownFor")
+            and "rate limit" in _trae_err[0].lower()):
+        # 4011 是上游的 60 秒短限流。引擎已回到 ready 且没有冷却时，这条
+        # lastError 只是历史记录，不能再拿来判「账号异常」。
+        _trae_note = _trae_err[0]
+        _trae_err = (None, _trae_err[1])
     return {
         "uid": a.get("uidHash") or a.get("uid"),
         "name": profile.get("username") or a.get("uid") or "Trae 账号",
@@ -3808,7 +4274,9 @@ def normalize_trae(a):
         "concurrency_limit": None,
         "account_status": status,
         "cooldown_for": a.get("cooldownFor"),
-        "last_error": a.get("lastError") or "",
+        "last_error": _trae_err[0],
+        "transient_error": _trae_err[1],
+        "last_note": _trae_note,
     }
 
 
@@ -3912,6 +4380,7 @@ def normalize_codearts(a):
             sub += " · " + " · ".join(bits)
     checked_in = bool(ck.get("ok")) and checked_at == _shanghai_today()
     enabled = not a.get("disabled")
+    _ca_err = split_engine_error(a.get("reason") or a.get("last_error"))
     return {
         "uid": uid,
         "name": a.get("nickname") or a.get("user_name") or (uid[:8] if uid else "?"),
@@ -3930,7 +4399,8 @@ def normalize_codearts(a):
         "concurrency_limit": a.get("max_concurrent"),
         "cooldown_until": cool_until or None,
         "cooldown_kind": a.get("cool_kind") or None,
-        "last_error": (str(a.get("reason") or a.get("last_error") or "").strip()[:200] or None),
+        "last_error": _ca_err[0],
+        "transient_error": _ca_err[1],
         # 积分来源的元信息：让前端能标注「数据陈旧」与到期日
         "credits_synced_at": credits_synced_at,
         "credits_stale": credits_stale,
@@ -4548,8 +5018,7 @@ def platform_status(up):
                         row["daily_chat_reward_status"] = (
                             "executed" if (hit and hit.get("ok") is not False) else "unknown")
                     if hit and hit.get("ok") is False and not row.get("daily_chatted_today"):
-                        row["daily_chat_error"] = str(hit.get("message") or "")[:240]
-                        row["daily_chat_error_at"] = hit.get("ts")
+                        note_daily_chat_failure(row, hit.get("message"), hit.get("ts"))
         elif name == "qwenwork":
             try:
                 st = engine_request(up, "GET", "/admin/settings", auth="none")
@@ -6329,6 +6798,99 @@ def _infer_cache_tokens(rows, window=1800.0):
     return hit, miss, pairs
 
 
+def _official_price_spec(model):
+    """按模型名查 `official_pricing.models`（大小写/区域后缀不敏感）。"""
+    table = CONFIG.get("official_pricing")
+    if not isinstance(table, dict):
+        return None
+    models = table.get("models")
+    if not isinstance(models, dict):
+        return None
+    lowered = {str(k).lower(): v for k, v in models.items()
+               if isinstance(v, dict)}
+    text = str(model or "").strip().lower()
+    # Trae 的 `-1214` 是渠道/版本后缀，不是另一档模型价；优先按基础模型名匹配。
+    text = re.sub(r"[（(].*?[)）]", "", text).strip()
+    candidates = [text]
+    for suffix in ("-1214", "-1017", "-sg", "-offpeak"):
+        if text.endswith(suffix):
+            candidates.append(text[: -len(suffix)])
+    for candidate in candidates:
+        spec = lowered.get(candidate)
+        if isinstance(spec, dict):
+            return spec
+    return None
+
+
+def _official_cost_cny(model, prompt_tokens, cached_tokens, completion_tokens):
+    """按官方三档价算参考成本；模型无官方价时返回 None。"""
+    spec = _official_price_spec(model)
+    if spec is None:
+        return None
+    try:
+        hit_price = float(spec.get("cache_hit"))
+        miss_price = float(spec.get("cache_miss"))
+        out_price = float(spec.get("output"))
+        unit = float(spec.get("unit") or 1_000_000)
+    except (TypeError, ValueError):
+        return None
+    if unit <= 0:
+        return None
+    prompt = max(0.0, _num(prompt_tokens))
+    cached = min(prompt, max(0.0, _num(cached_tokens)))
+    completion = max(0.0, _num(completion_tokens))
+    return round(((prompt - cached) * miss_price
+                  + cached * hit_price
+                  + completion * out_price) / unit, 6)
+
+
+def _infer_trae_cache_rows(rows, window=1800.0):
+    """Trae 上游恒报 cached_tokens=0（占位），按会话连续性回填前缀缓存。
+
+    上游 v5 的 token_usage 会给 `prompt_tokens_details.cached_tokens=0`，
+    但 Trae 并不把真实缓存量透传给第三方；如果直接按 0 算，2~3 亿输入 token
+    会被全部按未命中价计，参考成本虚高一个数量级。
+
+    判定依据只用引擎落盘的可复核字段：同账号 + 同 system prompt（system_sha
+    相同）、`n_msgs` 严格递增、`prompt_tokens` 严格递增、相邻请求间隔不超过
+    `window` 秒。此时上一轮的 prompt 是本轮的前缀，按上一轮 prompt_tokens
+    作为本轮可复用缓存量（再以本轮 prompt 封顶）。
+
+    只回填上游明确报 0 或缺失、且尚无真实正缓存值的 Trae 行；别家平台不碰。
+    """
+    trae = [r for r in rows
+            if r.get("platform") == "trae"
+            and (_known_num(r.get("prompt")) or 0) > 0]
+    trae.sort(key=lambda r: _num(r.get("at")))
+    seen = {}
+    inferred = 0
+    for row in trae:
+        count = _known_num(row.get("n_msgs"))
+        prompt = _known_num(row.get("prompt"))
+        at = _known_num(row.get("at"))
+        if count is None or prompt is None or prompt <= 0 or at is None:
+            continue
+        system_sha = str(row.get("system_sha") or "")
+        if not system_sha:
+            continue
+        key = (str(row.get("account") or ""), system_sha)
+        prev = seen.get(key)
+        current_cached = _known_num(row.get("cached"))
+        cache_from_prev = None
+        if (prev and prev["n_msgs"] < count and prev["prompt"] < prompt
+                and 0 <= at - prev["at"] <= window):
+            cache_from_prev = min(prev["prompt"], prompt)
+        if (cache_from_prev is not None and cache_from_prev > 0
+                and (current_cached is None or current_cached <= 0)):
+            row["cached"] = cache_from_prev
+            row["cache_source"] = "inferred_session"
+            inferred += 1
+        elif current_cached is not None and not row.get("cache_source"):
+            row["cache_source"] = "upstream"
+        seen[key] = {"n_msgs": count, "prompt": prompt, "at": at}
+    return inferred
+
+
 def _official_vs_ours(platform, model_label, public, mpaid, purchase, rate):
     """按同一批请求的真实 token 结构，算「我们 ÷ 官方 API」的倍率。
 
@@ -6992,6 +7554,7 @@ def _raccoon_checkin_result(result):
         reasons = []
         for tag, label in (("unbound", "未绑可信设备（需先补绑设备）"),
                            ("pending", "上游今日尚未发放"),
+                           ("manual", "待人工领取（需滑块验证）"),
                            ("ineligible", "无每日积分资格"),
                            ("claimed", "今日已领取")):
             matched = sum(1 for line in lines if f": {tag} " in line
@@ -8834,6 +9397,10 @@ class Handler(BaseHTTPRequestHandler):
         iso = row.get("iso") or (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at)) if at else "")
         # 结果口径：hub 系 outcome 字符串；Buddy2api status_code（200=成功）
         outcome = row.get("outcome") or row.get("status")
+        if isinstance(outcome, (int, float)) and not isinstance(outcome, bool):
+            # Trae 的 502/429 是数值状态码；前端 isBad() 只认 `http xxx` 字符串，
+            # 不能直接漏成 "502"，否则失败请求会被看成成功。
+            outcome = f"http {int(outcome)}"
         if not outcome:
             code = row.get("status_code")
             outcome = ("ok" if code == 200 else f"http {code}") if code is not None else ("ok" if row.get("ok") else "")
@@ -8863,6 +9430,24 @@ class Handler(BaseHTTPRequestHandler):
             cost_cny = None if raw_cny is None else float(raw_cny)
         except (TypeError, ValueError):
             cost_cny = None
+        # Trae 的 `priced=false` 表示引擎没给出该模型的价，0 不是「免费」。
+        # 旧行可能没有 priced 键；只要 cost 为 0 且没有 price_or_id，也按未知。
+        if name == "trae" and (
+                row.get("priced") is False
+                or (row.get("priced") is None and cost_cny == 0
+                    and not row.get("price_or_id"))):
+            cost_cny = None
+        # 视频行没有 token 价，按官方 MiniMax-H3 每秒价补一个参考值：
+        # 国内官方 768P ¥0.50/秒、2K ¥0.80/秒（与积分账单分开，只作参考）。
+        if cost_cny is None and model == "minimax-video-h3":
+            try:
+                seconds = float(row.get("seconds") or 0)
+                resolution = str(row.get("resolution") or "").upper()
+                rate = 0.50 if "768" in resolution else (0.80 if "2K" in resolution else None)
+                if seconds > 0 and rate is not None:
+                    cost_cny = round(seconds * rate, 6)
+            except (TypeError, ValueError):
+                pass
         # 缓存口径与 credit 同构：引擎明确说「上游没报缓存」（cached_reported
         # 为假）或整行 usage 缺失时，cached_tokens 里的 0 是占位而不是实测值。
         # 当成已知 0 会让看板算出 100% 覆盖、0% 命中，把「不知道」伪装成结论。
@@ -8897,10 +9482,14 @@ class Handler(BaseHTTPRequestHandler):
             "credit_source": ("upstream_usage" if name == "trae" and row.get("credit_reported")
                               else row.get("credit_source")),
             "cost_cny": cost_cny,
+            "cost_source": row.get("cost_source") or None,
             "elapsed_ms": row.get("elapsed_ms") if row.get("elapsed_ms") is not None else row.get("duration_ms"),
             "ttft_ms": row.get("ttft_ms"),
             "speed": speed,
             "outcome": outcome,
+            # Trae 会话连续性推算缓存用；非 Trae 平台这两个字段为 None/空。
+            "n_msgs": _known_num(row.get("n_msgs")),
+            "system_sha": row.get("system_sha") or "",
         }
 
     def _api_estimate(self):
@@ -8908,6 +9497,41 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(200, estimate_snapshot(force="force=1" in self.path))
         except Exception as exc:
             self._send_json(502, {"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+
+    def _usage_recent_pages(self, up, path, auth="auto", page_size=1000,
+                            timeout=90, max_pages=500):
+        """Read every page of a hub-style /usage/recent history.
+
+        WorkBuddy and Trae both expose total_pages and accept page=N; reading
+        pages in parallel keeps the all-history view usable (a single WorkBuddy
+        realm has ~25k rows in its segmented log). Returns (rows, first_page).
+        """
+        sep = "&" if "?" in path else "?"
+        first = engine_request(
+            up, "GET", f"{path}{sep}limit={page_size}&page=1",
+            auth=auth, timeout=timeout)
+        rows = list(first.get("rows") or first.get("items") or [])
+        try:
+            total_pages = int(first.get("total_pages") or 1)
+        except (TypeError, ValueError):
+            total_pages = 1
+        if total_pages > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            def fetch(page):
+                try:
+                    return engine_request(
+                        up, "GET", f"{path}{sep}limit={page_size}&page={page}",
+                        auth=auth, timeout=timeout)
+                except Exception:
+                    return None
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                for data in pool.map(
+                        fetch, range(2, min(total_pages, max_pages) + 1)):
+                    if isinstance(data, dict):
+                        rows.extend(data.get("rows") or data.get("items") or [])
+        return rows, first
 
     def _api_usage(self):
         from urllib.parse import parse_qs
@@ -8917,8 +9541,18 @@ class Handler(BaseHTTPRequestHandler):
             limit = int((params.get("limit") or ["60"])[0])
         except (ValueError, TypeError):
             limit = 60
+        all_mode = str((params.get("all") or [""])[0]).strip().lower() in (
+            "1", "true", "yes", "all")
         limit = max(1, min(500, limit))
-        requested_limit = limit
+        requested_limit = None if all_mode else limit
+        if all_mode:
+            with _usage_all_lock:
+                hit = _usage_all_cache.get("data")
+                if hit is not None and time.time() - _usage_all_cache["ts"] < _USAGE_ALL_TTL:
+                    cached = dict(hit)
+                    cached["cached"] = True
+                    return self._send_json(200, cached)
+            limit = 1000
         rows, errors, usd_cny = [], {}, None
         coverage = {}
         for up in active_upstreams():
@@ -8959,14 +9593,20 @@ class Handler(BaseHTTPRequestHandler):
                 elif name == "codearts":
                     if _codearts_workbuddy(up):
                         # WorkBuddy 原生出口：行里已有 token、credit、账号和耗时。
-                        data = engine_request(
-                            up, "GET", f"/usage/recent?realm=codearts&limit={limit}",
-                            auth="both", timeout=30)
-                        items = ((data.get("rows") if isinstance(data, dict) else data)
-                                 or [])
+                        if all_mode:
+                            items, data = self._usage_recent_pages(
+                                up, "/usage/recent?realm=codearts",
+                                auth="both", timeout=90)
+                        else:
+                            data = engine_request(
+                                up, "GET", f"/usage/recent?realm=codearts&limit={limit}",
+                                auth="both", timeout=30)
+                            items = ((data.get("rows") if isinstance(data, dict) else data)
+                                     or [])
                         # 网关本地账本补历史（引擎重启会清空最近请求），
                         # 本地行没有 credit，不影响估算。
-                        items = _merge_codearts_usage(items, _read_codearts_usage(limit))
+                        items = _merge_codearts_usage(
+                            items, _read_codearts_usage(10 ** 9 if all_mode else limit))
                     else:
                         # codearts2api 没有 /usage/recent；/admin/api/recent 是内存里
                         # 最近 100 条（重启清空），字段比 hub 系少：没有 token 计数。
@@ -8994,10 +9634,16 @@ class Handler(BaseHTTPRequestHandler):
                         realm_errors = []
                         for realm in ("cn", "intl"):
                             try:
-                                d2 = engine_request(
-                                    up, "GET", f"/usage/recent?realm={realm}&limit={limit}")
-                                r2 = d2.get("rows") if isinstance(d2, dict) else d2
-                                r2 = r2 or []
+                                if all_mode:
+                                    r2, d2 = self._usage_recent_pages(
+                                        up, f"/usage/recent?realm={realm}",
+                                        auth="auto")
+                                else:
+                                    d2 = engine_request(
+                                        up, "GET",
+                                        f"/usage/recent?realm={realm}&limit={limit}")
+                                    r2 = d2.get("rows") if isinstance(d2, dict) else d2
+                                    r2 = r2 or []
                                 realm_coverage[realm] = {"ok": True, "rows": len(r2)}
                                 items.extend(r2)
                                 if isinstance(d2, dict) and d2.get("usd_cny"):
@@ -9016,17 +9662,25 @@ class Handler(BaseHTTPRequestHandler):
                         continue
 
                     else:
-                        data = engine_request(up, "GET", f"/usage/recent?limit={limit}")
-                        items = data.get("rows") if isinstance(data, dict) else data
-                        items = items or []
+                        if all_mode and name == "trae":
+                            items, data = self._usage_recent_pages(
+                                up, "/usage/recent", auth="auto", timeout=90)
+                        else:
+                            data = engine_request(up, "GET", f"/usage/recent?limit={limit}")
+                            items = data.get("rows") if isinstance(data, dict) else data
+                            items = items or []
                         realm_coverage["all"] = {"ok": True, "rows": len(items)}
                         if isinstance(data, dict) and data.get("usd_cny"):
                             usd_cny = data.get("usd_cny")
                         if name == "trae":
-                            # trae2api-hub 只把成功请求写进 usage.jsonl；行里没有
-                            # outcome/status 字段，补成 ok 才能被前端算进成功数。
+                            # trae2api-hub 的 usage.jsonl 同时记录成功行和失败行：
+                            # 成功行没有 outcome/status，补成 ok；失败行有数值
+                            # status（502/429 等），必须保留给 _norm_usage_row 转
+                            # 成 `http 502`，否则会被误算成成功请求。
                             for item in items:
-                                if isinstance(item, dict) and not item.get("outcome"):
+                                if (isinstance(item, dict)
+                                        and not item.get("outcome")
+                                        and item.get("status") is None):
                                     item["outcome"] = "ok"
                 normed = [self._norm_usage_row(name, r) for r in items if isinstance(r, dict)]
                 for r in normed:
@@ -9039,22 +9693,47 @@ class Handler(BaseHTTPRequestHandler):
             # wb 双区部分失败时也保留 coverage：前端需要展示每个源的真实行数，
             # 只留 errors 里一条拼串会让该平台在覆盖面板上凭空消失。
             coverage[name] = realm_coverage
+        # Trae 的 cache 字段是上游占位 0（不是真的零命中），先按会话连续性
+        # 回填，再用官方三档价补参考成本。必须放在全量 rows 上算：推算依赖
+        # 同一会话前后两条请求，单条 normalize 时看不到上下文。
+        _infer_trae_cache_rows(rows)
+        for r in rows:
+            if r.get("platform") != "trae" or (_num(r.get("prompt")) <= 0):
+                continue
+            current_cost = _known_num(r.get("cost_cny"))
+            if current_cost is not None and current_cost > 0:
+                continue
+            official = _official_cost_cny(
+                r.get("model"), r.get("prompt"), r.get("cached"), r.get("completion"))
+            if official is not None:
+                r["cost_cny"] = official
+                r["cost_source"] = "official_reference"
         truncated = False
-        for sources in coverage.values():
-            for src in sources.values():
-                if isinstance(src, dict) and src.get("ok") and (src.get("rows") or 0) >= limit:
-                    truncated = True
+        if not all_mode:
+            for sources in coverage.values():
+                for src in sources.values():
+                    if isinstance(src, dict) and src.get("ok") and (src.get("rows") or 0) >= limit:
+                        truncated = True
         rows.sort(key=lambda r: r["at"], reverse=True)
         # Upstreams expose only recent windows, and Trae omits failed requests entirely.
         # Keep the result explicit so the dashboard never labels this as a complete daily count.
-        self._send_json(200, {"ok": True, "rows": rows, "errors": errors,
-                              "usd_cny": usd_cny,
-                              "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
-                              "requested_limit": requested_limit, "returned": len(rows),
-                              "truncated": truncated,
-                              "failure_coverage": {"complete": False,
-                                  "note": "上游日志窗口有限；Trae 上游仅记录成功请求"},
-                              "coverage": coverage})
+        payload = {"ok": True, "rows": rows, "errors": errors,
+                   "usd_cny": usd_cny,
+                   "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime()),
+                   "requested_limit": requested_limit, "returned": len(rows),
+                   "scope": "all" if all_mode else "recent",
+                   "truncated": truncated,
+                   "failure_coverage": {"complete": False,
+                       "note": ("全量历史：WorkBuddy/CodeArts/Trae 读取引擎分段日志；"
+                                "小浣熊/千问仅能取上游窗口；Trae 上游仅记录成功请求")
+                               if all_mode else
+                               "上游日志窗口有限；Trae 上游仅记录成功请求"},
+                   "coverage": coverage}
+        if all_mode and not errors:
+            with _usage_all_lock:
+                _usage_all_cache["ts"] = time.time()
+                _usage_all_cache["data"] = payload
+        self._send_json(200, payload)
 
     # ---- OAuth 添加账号 ----
 

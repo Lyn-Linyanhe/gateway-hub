@@ -160,32 +160,36 @@ table.acct th.col-state,table.acct td.col-state{width:78px;text-align:center}
 table.acct td.col-bar .bar{width:84px;min-width:84px}
 table.acct td.col-bar .pct{display:inline-block;min-width:46px;font-variant-numeric:tabular-nums}
 table.acct td.col-credit .num,table.acct td.col-bar{font-variant-numeric:tabular-nums}
-/* ── 额度预估：平台横排并排，列内模型纵向堆叠（大数字是主角）── */
-/* 平台数少（2-4 个）时一行铺开，跨平台可直接对比；窄屏自动折行。 */
-.est-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));
-  gap:14px;align-items:stretch}
-.est-plat-block{min-width:0;border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel2);display:flex;flex-direction:column}
-.est-plat-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;
-  padding-bottom:8px;margin-bottom:10px;border-bottom:1px solid var(--line)}
-.est-plat{font-size:13px;font-weight:700;color:var(--fg)}
-.est-bal{font-size:14px;font-weight:700;font-variant-numeric:tabular-nums}
-.est-bal.dim{color:var(--dim2);font-size:12px;font-weight:600}
-.est-unit{font-size:10.5px;color:var(--dim2);font-weight:500;margin-left:2px}
-.est-meta{font-size:10.5px;color:var(--dim2)}
-.est-err{font-size:11px;color:var(--orange);margin-bottom:7px}
-/* 列内模型纵向堆叠 */
-.est-tiles{display:flex;flex-direction:column;gap:8px}
-.est-tile{border:1px solid var(--line);border-radius:11px;padding:11px 13px;background:var(--panel)}
-.est-tile-num{font-size:24px;font-weight:800;letter-spacing:-.8px;line-height:1.1;
-  color:var(--accent);font-variant-numeric:tabular-nums}
-.est-tile-label{font-size:10px;color:var(--dim2);font-weight:600;
-  letter-spacing:.5px;text-transform:uppercase;margin-top:-1px}
-.est-tile-model{font-size:11.5px;font-weight:600;margin-top:8px;overflow-wrap:anywhere;color:var(--fg)}
-.est-tile-meta{display:flex;justify-content:space-between;gap:8px;
-  font-size:10.5px;color:var(--dim);margin-top:3px}
-.est-tile-meta.est-dim{color:var(--dim2);display:block}
-.est-rate{white-space:nowrap;font-variant-numeric:tabular-nums}
-.est-vs{color:var(--green);font-weight:600}
+/* 两个预估入口共用列宽，窄屏改成逐行标签。 */
+.est-list{display:grid;gap:0;min-width:0;grid-template-columns:minmax(0,1fr);container-type:inline-size}
+.est-plat-block{min-width:0}
+.est-plat-head{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;padding:5px 10px;background:var(--panel2)}
+.est-plat,.est-bal{font-size:12px;font-weight:600}
+.est-bal,.est-grid{font-variant-numeric:tabular-nums}
+.est-unit,.est-meta,.est-bal.dim{font-size:12px;color:var(--dim)}
+.est-err{font-size:12px;color:var(--orange);padding:6px 14px}
+.est-grid{display:grid;grid-template-columns:minmax(0,2.1fr) 1fr 1fr 1fr;align-items:center;gap:10px;padding:7px 10px;font-size:13px;text-align:right}
+.est-grid>span:first-child{text-align:left;overflow-wrap:anywhere}
+.est-grid small{margin-left:6px;line-height:1.5;color:var(--dim);font-weight:400;font-size:11px}
+.est-head{color:var(--dim);font-size:11px;padding-block:6px}
+.est-row{border-top:1px solid var(--line)}
+.est-row summary{cursor:pointer;list-style:none}
+.est-row summary::-webkit-details-marker{display:none}
+.est-row summary:hover,.est-row[open] summary{background:var(--panel2)}
+.est-row summary:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.est-row summary>span:first-child::before{content:'▸ ';color:var(--dim)}
+.est-row[open] summary>span:first-child::before{content:'▾ '}
+.est-forecast{color:var(--accent-text);font-size:14px;font-weight:700}
+.est-info{display:flex;flex-wrap:wrap;gap:6px 20px;padding:10px 14px;color:var(--dim);font-size:12px;overflow-wrap:anywhere}
+.est-info p{margin:0;flex-basis:100%}
+.est-vs{color:var(--green)}
+.est-plat-block>.est-empty,.est-plat-block>.est-folded{margin:6px 14px 10px}
+@container (max-width:560px){
+  .est-head{display:none}
+  .est-row summary{grid-template-columns:repeat(3,minmax(0,1fr));font-size:12px;gap:6px;text-align:left;overflow-wrap:anywhere}
+  .est-row summary>span:first-child{grid-column:1/-1;font-weight:600}
+  .est-row [data-label]::before{display:block;content:attr(data-label);font-size:10px;color:var(--dim);font-weight:400;margin-bottom:2px}
+}
 .est-empty{font-size:11.5px;color:var(--dim2);padding:5px 0}
 .est-folded{margin-top:8px}
 .est-folded>summary{font-size:11px;color:var(--dim);cursor:pointer;
@@ -451,7 +455,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       <div class="grid3" id="realm-cards"></div>
     </section>
     <section class="card" id="overview-estimate-card" aria-labelledby="overview-estimate-title">
-      <h2 id="overview-estimate-title" tabindex="-1">额度与倍率 <span class="sub">全平台横向对照</span></h2>
+      <h2 id="overview-estimate-title" tabindex="-1">额度与倍率 <span class="sub">同一余额下的各行余量不可相加</span></h2>
       <div id="overview-estimate" class="est-list"><div class="empty">加载中…</div></div>
       <div class="sub" id="overview-estimate-note" style="margin-top:8px"></div>
       <div class="sub" style="margin-top:10px"><button class="btn sec mini" type="button" data-goto-view="capacity">查看完整口径与说明</button></div>
@@ -497,7 +501,7 @@ textarea.control{min-height:84px;padding:9px 12px;resize:vertical}
       </select>
       <select id="acc-state-filter" aria-label="账号状态">
         <option value="">全部状态</option><option value="issue">有账号异常</option><option value="disabled">已停用</option>
-        <option value="expired">凭证已过期</option><option value="identity">凭证或身份异常</option><option value="incomplete">平台读取不完整</option>
+        <option value="expired">凭证已过期</option><option value="identity">凭证或身份异常</option><option value="flaky">网络抖动（自动重试）</option><option value="incomplete">平台读取不完整</option>
         <option value="low">余额不足（用尽或低于 25%）</option><option value="unknown">余额未知</option><option value="partial">余额部分未知</option>
       </select>
       <select id="acc-realm-filter" aria-label="账号区域" class="control">
@@ -824,13 +828,13 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
     </div>
 
     <section class="card" aria-labelledby="capacity-title">
-      <h2 id="capacity-title" tabindex="-1">额度可用量预估 <span class="sub">全平台横向对照</span></h2>
+      <h2 id="capacity-title" tabindex="-1">额度可用量预估 <span class="sub">同一余额下的各行余量不可相加</span></h2>
       <details class="section-help" open>
         <summary>查看计算口径</summary>
-        <p><b>单价</b>：WorkBuddy 按同模型逐请求实扣积分 ÷ token；小浣熊只使用唯一关联的账单；Trae 只用累计实扣计数器增量 ÷ 同期 token。官方 credits / consumption_rate 倍率只做模型页展示，<b>不参与</b>单价推算。限免请求（credit=0）不进分母，只做标注。各平台积分单位不同，不能直接比大小。</p>
+        <p><b>单价</b>：WorkBuddy 按同模型逐请求实扣积分 ÷ token；小浣熊使用单模型账号当日限时池消耗或唯一关联的账单；Trae 只用累计实扣计数器增量 ÷ 同期 token。官方 credits / consumption_rate 倍率只做模型页展示，<b>不参与</b>单价推算。限免请求（credit=0）不进分母，只做标注。各平台积分单位不同，不能直接比大小。</p>
         <p><b>预计 token</b>：模型可用余额 ÷ 单价。双区同名模型按区拆开各算一份；同区多模型共用同一份余额时，各行的数字是「独占该余额」的上限，不能相加。</p>
         <p><b>人民币</b>：按 config 的 <code>account_purchase</code>（买号价 ÷ 初始积分）折算，「含签到」再按每日签到积分 × checkin_days 摊薄。只用于同一模型在不同平台 / 买号方案之间的比较。</p>
-        <p><b>官方倍率</b>：把同一批实测请求的真实 prompt / cached / completion 分别乘官方三档价（缓存命中 / 未命中 / 输出）累加，得到官方要花的钱，再除以我们的买号摊分成本。命中率天然一致，不需要假设。官方价配在 config 的 <code>official_pricing</code>。</p>
+        <p><b>官方倍率</b>：把同一批实测请求的真实 prompt / cached / completion 分别乘官方三档价（缓存命中 / 未命中 / 输出）累加，得到官方要花的钱，再用买号摊分成本除以官方成本。缺少缓存数据时标注推算或下界。官方价配在 config 的 <code>official_pricing</code>。</p>
       </details>
       <div id="capacity-estimate" class="est-list"><div class="empty">加载中…</div></div>
       <div class="sub" id="capacity-estimate-note" style="margin-top:8px"></div>
@@ -847,9 +851,10 @@ Authorization: Bearer &lt;GATEWAY_KEY&gt;</pre>
             <button class="subtab" type="button" data-subview="logs">实时日志</button>
           </div>
         </div>
-        <div class="pagesub">全平台请求记录（每平台最多 500 条）；筛选同步作用于 KPI、图表、汇总表与 CSV 导出。</div>
+        <div class="pagesub">全平台请求记录（默认每平台最近 500 条，可切换全部历史）；筛选同步作用于 KPI、图表、汇总表与 CSV 导出。</div>
       </div>
       <div class="actions">
+        <button class="btn sec mini" id="btn-usage-all">加载全部历史</button>
         <button class="btn sec mini" id="btn-usage-refresh">刷新</button>
       </div>
     </div>
@@ -3330,6 +3335,31 @@ function renderOverview(d){
           </div>
         </div>`);
       });
+      // 瞬时网络错误（引擎刷积分/发请求时上游掐断连接）：账号本身没问题，
+      // 引擎下一轮刷新会自动重试，所以只在这里汇总一行、不进异常队列。
+      const flakyAccs=(p.accounts||[]).filter(a=>a.transient_error);
+      if(flakyAccs.length){
+        actRows.push(`<div class="flex-between" style="padding:8px 0;border-bottom:1px solid var(--line)">
+          <div style="min-width:0"><div class="toolbar" style="margin:0;gap:6px">${badge}<span class="pill gray">网络抖动 ${flakyAccs.length}</span></div>
+            <div class="sub" title="${esc(flakyAccs.map(a=>a.name+'：'+a.transient_error).join('；'))}">${esc(flakyAccs.map(a=>a.name).join('、'))} 最近一次上游连接被掐断，引擎会自动重试，不影响用号</div></div>
+          <div class="toolbar" style="margin:0;gap:6px">
+            <button class="btn sec mini" type="button" data-ov-jump="${esc(p.name)}">查看</button>
+          </div>
+        </div>`);
+      }
+      // 模型级限流（6004）：账号本身健康，只有某个模型的冷却窗口，
+      // 不能和账号异常混在一起（那会引导用户重连/加号）。
+      const throttleAccs=(p.accounts||[]).filter(a=>(a.model_cooldowns||[]).length);
+      if(throttleAccs.length){
+        const detail=throttleAccs.map(a=>a.name+'：'+a.model_cooldowns.map(x=>x.model).join('、')).join('；');
+        actRows.push(`<div class="flex-between" style="padding:8px 0;border-bottom:1px solid var(--line)">
+          <div style="min-width:0"><div class="toolbar" style="margin:0;gap:6px">${badge}<span class="pill gray">模型限流 ${throttleAccs.length}</span></div>
+            <div class="sub" title="${esc(detail)}">${esc(detail)}；仅影响对应模型，账号其它模型可用</div></div>
+          <div class="toolbar" style="margin:0;gap:6px">
+            <button class="btn sec mini" type="button" data-ov-jump="${esc(p.name)}">查看</button>
+          </div>
+        </div>`);
+      }
       if(p.health&&p.name==='raccoon'){
         const unboundCount=(p.accounts||[]).filter(a=>a.enabled&&a.device_bound==='unbound'&&!a.checked_in).length;
         if(unboundCount>0){
@@ -3434,6 +3464,7 @@ function renderPlatforms(platforms){
       if(state==='incomplete') return !p.health||!!(p.error||p.credits_error||p.data_state==='partial'||p.balance_state==='partial');
       if(state==='expired') return a.account_status==='expired';
       if(state==='identity') return !!a.identity_mismatch||!!a.last_error||!!a.daily_chat_error||a.account_status==='error';
+      if(state==='flaky') return !!a.transient_error;
       if(state==='disabled') return !a.enabled;
       if(state==='low') return remain!==null&&(remain<=0||(size>0&&remain/size<.25));
       if(state==='unknown') return remain===null;
@@ -3444,7 +3475,7 @@ function renderPlatforms(platforms){
     matches+=accs.length;
     const REALM_ORDER=['cn','intl',null];
     const issueFirst=!!document.getElementById('acc-issue-first')?.checked;
-    const issueRank=a=>(!a.enabled||a.identity_mismatch||a.last_error||a.daily_chat_error||['expired','error'].includes(a.account_status)||(knownNumber(a.remain)!==null&&knownNumber(a.remain)<=0))?0:1;
+    const issueRank=a=>(!a.enabled||a.identity_mismatch||a.last_error||a.daily_chat_error||['expired','error'].includes(a.account_status)||(knownNumber(a.remain)!==null&&knownNumber(a.remain)<=0))?0:(a.transient_error?0.5:1);
     const groups=REALM_ORDER.map(realm=>{
       let list=accs.filter(a=>(a.realm||null)===realm);
       if(sortKey&&typeof sortRows==='function') list=sortRows(list,a=>accSortValue(a,sortKey),sortDir);
@@ -3504,8 +3535,10 @@ function renderPlatforms(platforms){
         ||a.last_error
         ||(a.account_status==='expired'?'凭证已过期，请重新登录':''),
         capNote, disabledNote].filter(Boolean).join('；');
+      // 瞬时网络错误：灰字单列，措辞上明确「账号没问题」，避免被读成凭证异常。
+      const flakyNote=a.transient_error?`网络抖动（引擎自动重试）：${String(a.transient_error).slice(0,70)}`:'';
       const realmCell=multiRealm?`<span class="sub-cell">${esc(REALM_LABEL[a.realm]||'—')}</span>`:realmPill(a);
-      return `<tr><td class="num seq-cell">${no}</td><td class="name-cell">${esc(a.name)} ${warn}<div class="sub-cell">${esc(a.sub||'')}</div>${issue?`<div class="account-issue">${esc(issue)}</div>`:''}</td>
+      return `<tr><td class="num seq-cell">${no}</td><td class="name-cell">${esc(a.name)} ${warn}<div class="sub-cell">${esc(a.sub||'')}</div>${issue?`<div class="account-issue">${esc(issue)}</div>`:''}${flakyNote?`<div class="account-issue" title="${esc(a.transient_error)}">${esc(flakyNote)}</div>`:''}</td>
         <td class="col-realm">${realmCell}</td>
         <td class="num col-credit">${creditCell}</td>
         <td class="col-bar">${barCell}</td>
@@ -3577,6 +3610,7 @@ function renderPlatforms(platforms){
 
 /* ── 用量 ── */
 let USAGE={rows:[],usd_cny:null}, UPAGE=1, USAGE_REQUEST=0, PENDING_USAGE_KEY=null, USAGE_LOADED=false;
+let USAGE_SCOPE='recent'; // recent | all
 let USAGE_RATE={}; // "平台/模型" -> {factor, source}（目录倍率，供换算统计比对）
 let USAGE_SORT={records:{key:'',dir:'desc'}, conv:{key:'',dir:'desc'}, permodel:{key:'',dir:'desc'}};
 function sortUsageList(list, section, getVal){
@@ -3618,12 +3652,19 @@ async function loadUsage(force=false){
   }
   const request=++USAGE_REQUEST;
   let catalogError=null;
+  const usageUrl=USAGE_SCOPE==='all'?'/api/usage?all=1':'/api/usage?limit=500';
+  const usageTimeout=USAGE_SCOPE==='all'?180000:undefined;
   try{
     const [d,cat]=await Promise.all([
-      api('/api/usage?limit=500'),
+      api(usageUrl, usageTimeout?{timeoutMs:usageTimeout}:{}),
       api('/api/catalog').catch(error=>{catalogError=error;return null;}),
     ]);
     if(request!==USAGE_REQUEST) return;
+    if(USAGE_SCOPE==='all'&&d.scope!=='all'){
+      USAGE_SCOPE='recent';
+      syncUsageAllButton();
+      return viewFailure('usage',new Error('当前网关后端未加载全量历史接口，请重启 gateway-hub 后重试'));
+    }
     USAGE=d;
     USAGE_LOADED=true;
     USAGE_RATE=buildRateMap(cat);
@@ -3701,11 +3742,16 @@ function renderUsageStats(rows){
   const knownPrompt=rows.filter(r=>r.cached!=null).reduce((n,r)=>n+(r.prompt||0),0);
   const hit=knownPrompt>0?Math.round(cached/knownPrompt*100):null;
   const cacheCoverage=prompt>0?Math.round(knownPrompt/prompt*100):0;
+  const inferredRows=rows.filter(r=>r.cache_source==='inferred_session').length;
+  const costRows=rows.filter(r=>knownNumber(r.cost_cny)!==null);
+  const costTotal=costRows.reduce((s,r)=>s+knownNumber(r.cost_cny),0);
+  const costCoverage=rows.length?(costRows.length/rows.length*100).toFixed(1):'0.0';
   const avg=rows.length?rows.reduce((s,r)=>s+(Number(r.elapsed_ms)||0),0)/rows.length:0;
   document.getElementById('usage-stats').innerHTML=`
     <div class="kpi"><div class="label">请求数</div><div class="num indigo">${rows.length}</div><div class="note">成功 ${okN} · 成功率 ${rows.length?Math.round(okN/rows.length*100)+'%':'—'}</div></div>
-    <div class="kpi"><div class="label">总 Token</div><div class="num">${fmtTok(total)}</div><div class="note">↓ ${fmtTok(prompt)} · ↑ ${fmtTok(completion)} · 缓存 ${fmtTok(cached)}${hit!==null?`（已知样本 ${hit}%）`:'（未知）'} · 缓存数据覆盖 ${cacheCoverage}%</div></div>
+    <div class="kpi"><div class="label">总 Token</div><div class="num">${fmtTok(total)}</div><div class="note">↓ ${fmtTok(prompt)} · ↑ ${fmtTok(completion)} · 缓存 ${fmtTok(cached)}${hit!==null?`（已知样本 ${hit}%）`:'（未知）'} · 缓存数据覆盖 ${cacheCoverage}%${inferredRows?` · 推算 ${inferredRows} 行`:''}</div></div>
     <div class="kpi"><div class="label">积分消耗</div><div class="num orange">${creditRows.length?credit.toFixed(2):'未知'}</div><div class="note" style="white-space:normal">${pfChips}<div style="margin-top:3px">积分覆盖 ${creditRows.length}/${rows.length}</div></div></div>
+    <div class="kpi"><div class="label">参考成本总额</div><div class="num green">${costRows.length?'¥'+costTotal.toFixed(2):'未知'}</div><div class="note">成本覆盖 ${costRows.length}/${rows.length}（${costCoverage}%）${costRows.length&&costRows.length<rows.length?' · 未知部分未计入':''} · 按官方价估算</div></div>
     <div class="kpi"><div class="label">平均耗时</div><div class="num">${avg?(avg/1000).toFixed(2)+' s':'—'}</div><div class="note">${rows.length} 条请求</div></div>`;
 }
 /* 用量曲线（多平台）：时间分桶的 token 堆叠柱（桶内按平台分段）+ 各平台缓存命中率折线 */
@@ -3833,10 +3879,11 @@ function renderUsageCharts(rows){
       </div>
       ${chart1}
     </div>`;
+  const hasInferred=rows.some(r=>r.cache_source==='inferred_session');
   if(cacheEl) cacheEl.innerHTML=`
     <div class="card" style="margin-bottom:12px">
       <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px">
-        <h3 style="margin:0">缓存命中率 <span class="sub">已知缓存样本：缓存 ÷ 输入</span></h3>
+        <h3 style="margin:0">缓存命中率 <span class="sub">已知缓存样本：缓存 ÷ 输入${hasInferred?'（Trae 按会话连续性推算）':''}</span></h3>
         <span style="flex:1"></span>
         ${hitLegend}
         ${noCache.length?`<span class="sub-cell">${esc(noCache.join('/'))} 上游不回传缓存，无曲线</span>`:''}
@@ -3850,8 +3897,9 @@ function renderUsagePerModel(rows){
   const agg={};
   for(const r of rows){
     const k=(r.platform||'?')+'|'+(r.model||'?');
-    const e=agg[k]||(agg[k]={platform:r.platform,model:r.model,count:0,prompt:0,completion:0,cached:0,cacheKnown:0,total:0,credit:0,cny:0,creditN:0,cnyN:0,ok:0});
+    const e=agg[k]||(agg[k]={platform:r.platform,model:r.model,count:0,prompt:0,completion:0,cached:0,cacheKnown:0,cacheInferred:0,total:0,credit:0,cny:0,creditN:0,cnyN:0,ok:0});
     e.count++; e.prompt+=r.prompt||0; e.completion+=r.completion||0; e.cached+=r.cached||0; if(r.cached!=null) e.cacheKnown++;
+    if(r.cache_source==='inferred_session') e.cacheInferred++;
     e.total+=r.total||0;
     if(knownNumber(r.credit)!==null){e.credit+=knownNumber(r.credit);e.creditN++;}
     if(knownNumber(r.cost_cny)!==null){e.cny+=knownNumber(r.cost_cny);e.cnyN++;}
@@ -3860,6 +3908,19 @@ function renderUsagePerModel(rows){
   const base=Object.values(agg).sort((a,b)=>b.count-a.count);
   const list=sortUsageList(base,'permodel',(e,k)=>k==='rate'?(e.count?e.ok/e.count:null):(k==='credit'?(e.creditN?e.credit:null):(k==='cny'?(e.cnyN?e.cny:null):e[k])));
   const grand=list.reduce((s,e)=>s+e.total,0);
+  const totalCount=list.reduce((s,e)=>s+e.count,0);
+  const totalPrompt=list.reduce((s,e)=>s+e.prompt,0);
+  const totalCompletion=list.reduce((s,e)=>s+e.completion,0);
+  const totalCached=list.reduce((s,e)=>s+e.cached,0);
+  const totalCredit=list.reduce((s,e)=>s+e.credit,0);
+  const totalCreditN=list.reduce((s,e)=>s+e.creditN,0);
+  const totalCny=list.reduce((s,e)=>s+e.cny,0);
+  const totalCnyN=list.reduce((s,e)=>s+e.cnyN,0);
+  const totalRow=list.length?`<tr style="font-weight:700;border-top:2px solid var(--line2)">
+    <td colspan="2">当前筛选合计</td><td class="num">${totalCount}</td>
+    <td class="num">${fmtTok(totalPrompt)}</td><td class="num">${fmtTok(totalCompletion)}</td><td class="num">${fmtTok(totalCached)}</td>
+    <td class="num">${fmtTok(grand)}</td><td class="num" style="color:var(--orange)">${totalCreditN?totalCredit.toFixed(2):'未知'}</td>
+    <td class="num">${totalCnyN?'¥'+totalCny.toFixed(2):'未知'}</td><td class="num">—</td></tr>`:'';
   document.getElementById('usage-permodel').innerHTML=list.length?list.map(e=>{
     const rate=e.count?Math.round(e.ok/e.count*100)+'%':'—';
     const price=e.cnyN?'¥'+e.cny.toFixed(4):'未知';
@@ -3867,13 +3928,13 @@ function renderUsagePerModel(rows){
     const pfColor=PF_COLOR[e.platform]||'var(--accent)';
     return `<tr><td><span class="pill" style="color:${pfColor};background:var(--panel2);border-color:var(--line)">${esc(PLATFORM_LABEL[e.platform]||e.platform)}</span></td>
       <td class="mono wrap-cell">${esc(e.model)}</td><td class="num">${e.count}</td>
-      <td class="num">${fmtTok(e.prompt)}</td><td class="num">${fmtTok(e.completion)}</td><td class="num">${e.cacheKnown?fmtTok(e.cached)+(e.cacheKnown<e.count?'（部分）':''):'未知'}</td>
+      <td class="num">${fmtTok(e.prompt)}</td><td class="num">${fmtTok(e.completion)}</td><td class="num">${e.cacheKnown?fmtTok(e.cached)+(e.cacheInferred?`<div class="sub-cell">推算 ${e.cacheInferred}/${e.count} 行</div>`:(e.cacheKnown<e.count?'（部分）':'')):'未知'}</td>
       <td class="num" style="font-weight:700">${fmtTok(e.total)}
         <div class="sharebar" title="占当前筛选总 token ${pct.toFixed(1)}%"><div style="width:${Math.max(2,pct).toFixed(1)}%;background:${PF_COLOR[e.platform]||'var(--accent)'}"></div></div>
         <div class="sub-cell">${pct.toFixed(1)}%</div></td>
       <td class="num" style="color:${e.credit?'var(--orange)':'inherit'}">${e.creditN?e.credit.toFixed(2):'未知'}</td>
       <td class="num">${price}</td><td class="num">${rate}</td></tr>`;
-  }).join(''):'<tr><td colspan="10" class="empty">—</td></tr>';
+  }).join('')+totalRow:'<tr><td colspan="10" class="empty">—</td></tr>';
 }
 function renderUsage(){
   syncUsageCascadeOptions();
@@ -3890,7 +3951,7 @@ function renderUsage(){
     const tokSub=[];
     if(r.prompt) tokSub.push('↓ '+fmtTok(r.prompt));
     if(r.completion) tokSub.push('↑ '+fmtTok(r.completion));
-    tokSub.push(cachedPct==null?'缓存未知':'缓存 '+cachedPct+'%');
+    tokSub.push(cachedPct==null?'缓存未知':'缓存 '+cachedPct+'%'+(r.cache_source==='inferred_session'?'（推算）':''));
     const meta=[];
     if(r.reasoning_effort) meta.push(`<span class="pill purple">${esc(r.reasoning_effort)}</span>`);
     if(r.stream!=null) meta.push(r.stream?'流式':'非流式');
@@ -3913,7 +3974,8 @@ function renderUsage(){
       const spanH=(Math.max(...ats)-Math.min(...ats))/3600;
       const sinceV=document.getElementById('usage-since').value;
       const sinceLabel={today:'今天','24h':'最近 24 小时','7d':'最近 7 天'}[sinceV];
-      range.textContent=`数据范围：最近 ${spanH<1?Math.round(spanH*60)+' 分钟':spanH.toFixed(1)+' 小时'} · ${USAGE.rows.length} 条${sinceLabel?` · 筛选：${sinceLabel}`:''}`;
+      const scopeLabel=USAGE.scope==='all'?'全部历史':`最近 ${spanH<1?Math.round(spanH*60)+' 分钟':spanH.toFixed(1)+' 小时'}`;
+      range.textContent=`数据范围：${scopeLabel} · ${USAGE.rows.length} 条${sinceLabel?` · 筛选：${sinceLabel}`:''}`;
     } else range.textContent='';
   }
   const filters=['usage-search','usage-filter','usage-model','usage-account','usage-key','usage-outcome','usage-since'];
@@ -3922,9 +3984,16 @@ function renderUsage(){
   const meta=[];
   if(USAGE.generated_at) meta.push('刷新于 '+new Date(USAGE.generated_at.replace?USAGE.generated_at.replace(/([+-]\d\d)(\d\d)$/,'$1:$2'):USAGE.generated_at).toLocaleString());
   const returned=USAGE.returned??USAGE.rows.length, requested=USAGE.requested_limit??500;
-  meta.push(`最多 ${requested} 条，当前返回 ${returned} 条${USAGE.truncated?'（已截断）':'（未显示截断）'}`);
+  if(USAGE.scope==='all'){
+    meta.push(`全部历史已加载 ${returned} 条`);
+  }else{
+    meta.push(`最多 ${requested} 条，当前返回 ${returned} 条${USAGE.truncated?'（已截断）':'（未显示截断）'}`);
+  }
   const coverage=USAGE.coverage||{};
-  const covered=Object.entries(coverage).map(([p,v])=>`${PLATFORM_LABEL[p]||p} ${v.returned??v.rows??0}/${v.requested??requested}`).join(' · ');
+  const covered=Object.entries(coverage).map(([p,v])=>{
+    const n=v.returned??v.rows??0;
+    return `${PLATFORM_LABEL[p]||p} ${n}${USAGE.scope==='all'?' 条':`/${v.requested??requested}`}`;
+  }).join(' · ');
   if(covered) meta.push('平台覆盖：'+covered);
   if(USAGE.failure_coverage?.note) meta.push(USAGE.failure_coverage.note);
   if(USAGE.errors&&Object.keys(USAGE.errors).length) meta.push('读取失败：'+Object.keys(USAGE.errors).map(p=>PLATFORM_LABEL[p]||p).join('、'));
@@ -3986,7 +4055,10 @@ function renderUsageConversion(rows){
     const rate=v.creditTok>0&&v.creditN?v.credit/v.creditTok*1000:null;
     return `${PLATFORM_LABEL[p]||p}: ${v.n} 次 · ${fmtTok(v.tok)} tok · ${v.creditN?v.credit.toFixed(2)+` 分（${rate!==null?rate.toFixed(4):'—'}/千tok，积分覆盖 ${v.creditN}/${v.n}）`:`积分未知（覆盖 ${v.creditN}/${v.n}，上游未提供逐条扣费）`}${v.cnyN?` · 参考 ¥${v.cny.toFixed(2)}，成本覆盖 ${v.cnyN}/${v.n}`:''}`;
   }).join('　|　');
-  note.textContent='平台汇总（当前筛选）→ '+summary;
+  const totalCny=list.reduce((s,e)=>s+e.cny,0);
+  const totalCnyN=list.reduce((s,e)=>s+e.cnyN,0);
+  const totalN=list.reduce((s,e)=>s+e.n,0);
+  note.textContent=`当前筛选合计：参考成本 ¥${totalCny.toFixed(2)}（成本覆盖 ${totalCnyN}/${totalN} 条）　|　平台汇总 → ${summary}`;
 }
 /* 额度可用量预估（总览页）：余额 ÷ 实测有效单价 → 预计可用 token。
    单价统一为「分/Mtok」：WorkBuddy/Qoder 用 Σ实扣 ÷ Σtoken，
@@ -4027,10 +4099,10 @@ function renderEstimate(){
     targets.forEach(el=>{ el.innerHTML='<div class="empty">预估加载中…</div>'; });
     return;
   }
-  // 平台横向并排：每个平台一列（列内模型纵向堆叠），跨平台一眼对比。
-  // 模型块里「预计 token」是大数字主角，平台名/单价/样本量退为注释。
-  // 样本不足的模型折叠成一行计数（原来每个占一行「待测」，同一件事重复多遍）。
-  let html='';
+  const sources={measured:'逐笔实扣',limited_pool:'限时池估算',measured_dominant:'平台均价代估',
+    anchored:'钱包锚定',wallet:'钱包均价',measured_credits:'平台均价',measured_7d:'平台均价'};
+  const price=v=>Number(v).toLocaleString('zh-CN',{maximumSignificantDigits:6});
+  const money=v=>'¥'+Number(v).toFixed(v>0&&v<0.01?6:2);
   const blocks=[];
   for(const p of d.platforms){
     const errors=[p.error, p.usage_error?`用量读取失败：${p.usage_error}`:''].filter(Boolean);
@@ -4040,32 +4112,45 @@ function renderEstimate(){
       : '<span class="est-bal dim">余额待测</span>';
     const models=(p.models||[]);
     const purchase=p.purchase||{};
-    const purchaseText=(purchase.price_cny!=null&&purchase.initial_credits)
-      ? `买号 ¥${fmt(purchase.price_cny)}/${fmt(purchase.initial_credits)}${esc(p.balance_unit||'分')} · ¥${Number(purchase.rmb_per_credit).toFixed(4)}/${esc(p.balance_unit||'分')}${purchase.daily_checkin_credits?` · 签到 ${fmt(purchase.daily_checkin_credits)}/天×${purchase.checkin_days||20}`:''}`
-      : '';
-    const priced=models.filter(m=>m.rate_per_mtok!=null);
-    const unpriced=models.filter(m=>m.rate_per_mtok==null);
-    const tiles=priced.map(m=>{
-      // 单模型可用余额优先（跨区/分池时与平台总额不同），否则用平台余额。
-      const usable=m.model_balance!=null?m.model_balance:p.balance;
-      const tokens=m.est_tokens!=null?fmtTok(m.est_tokens):'—';
-      const detail=[m.samples?`${m.samples} 条样本`:null,
-                    m.sample_hours!=null?`${m.sample_hours}h`:null]
-                   .filter(Boolean).join(' · ');
+    const unit=esc(p.balance_unit||'分');
+    const purchaseText=purchase.price_cny!=null&&purchase.initial_credits
+      ? `买号 ¥${price(purchase.price_cny)}/${fmt(purchase.initial_credits)}${unit}${purchase.rmb_per_credit!=null?' · ¥'+price(purchase.rmb_per_credit)+'/'+unit:''}${purchase.daily_checkin_credits?` · 签到 ${fmt(purchase.daily_checkin_credits)}/天×${fmt(purchase.checkin_days??20)}`:''}` : '';
+    const priced=models.filter(m=>m.rate_per_mtok>0);
+    const unpriced=models.filter(m=>!(m.rate_per_mtok>0));
+    const rows=priced.map(m=>{
+      const usable='model_balance' in m?m.model_balance:p.balance;
+      const source=m.balance_scope==='全平台'?'平台均价':sources[m.rate_source]||'来源待核';
+      const sampleUnit=m.rate_source==='limited_pool'?' 个账号':m.rate_source==='measured_7d'?' 天':' 条样本';
+      const small=m.rate_source==='measured'&&m.balance_scope!=='全平台'&&
+        (m.samples<3||(m.sample_tokens!=null&&m.sample_tokens<10000));
+      const estimated=usable!=null&&m.est_tokens!=null&&(!small||usable===0);
+      const range=m.est_tokens_range;
+      const key=esc(JSON.stringify([p.name,m.model,m.balance_scope||'']));
       const rmb100=m.rmb_per_100m!=null?m.rmb_per_100m
         :(m.rmb_per_mtok!=null?m.rmb_per_mtok*100:null);
       const rmb100c=m.rmb_per_100m_checkin!=null?m.rmb_per_100m_checkin
         :(m.rmb_per_mtok_checkin!=null?m.rmb_per_mtok_checkin*100:null);
       const checkinDays=m.checkin_days??purchase.checkin_days??20;
-      return `<div class="est-tile">
-        <div class="est-tile-num">${tokens}</div>
-        <div class="est-tile-label">tokens</div>
-        <div class="est-tile-model mono">${esc(m.model)}</div>
-        <div class="est-tile-meta">
-          <span class="est-rate">${Number(m.rate_per_mtok).toFixed(2)} <span class="est-unit">${esc(p.balance_unit||'分')}/Mtok</span></span>
-        </div>
-        ${rmb100!=null?`<div class="est-tile-meta"><span class="est-rate">¥${Number(rmb100).toFixed(2)} <span class="est-unit">/亿 token</span></span>${m.tokens_per_cny?`<span class="est-unit">¥1 ≈ ${fmtTok(m.tokens_per_cny)} tok</span>`:''}</div>`:''}
-        ${rmb100c!=null&&Number(rmb100c)!==Number(rmb100)?`<div class="est-tile-meta"><span class="est-rate">含签到${checkinDays}天 ¥${Number(rmb100c).toFixed(2)} <span class="est-unit">/亿 token</span></span></div>`:''}
+      return `<details class="est-row" data-est-key="${key}">
+        <summary class="est-grid">
+          <span class="mono">${esc(m.model)}${m.balance_scope&&m.balance_scope!=='全平台'?`<small>${esc(m.balance_scope)}</small>`:''}</span>
+          <span data-label="${unit}/Mtok">${price(m.rate_per_mtok)}<small>${unit}</small></span>
+          <span data-label="计价依据">${esc(source)}</span>
+          <span data-label="预计余量" class="${estimated?'est-forecast':'est-meta'}">${estimated?fmtTok(m.est_tokens):usable==null?'余额待测':small?'样本不足':'暂不估算'}</span>
+        </summary>
+        <div class="est-info">
+          ${usable!=null?`<span>可用 ${price(usable)}${unit}</span>`:''}
+          ${m.samples?`<span>${fmt(m.samples)+sampleUnit}</span>`:''}
+          ${rmb100!=null?`<span>${money(rmb100)}/亿 token</span>`:''}
+          ${purchaseText?`<span>${purchaseText}</span>`:''}
+          ${m.note?`<p>${esc(m.note)}</p>`:''}
+          ${small&&usable>0?'<span>至少需要 3 条扣费样本且累计达到 1 万 Token</span>':''}
+          ${m.sample_tokens?`<span>样本 ${fmtTok(m.sample_tokens)} tokens</span>`:''}
+          ${m.sample_hours!=null?`<span>样本跨度 ${price(m.sample_hours)}h</span>`:''}
+          ${m.free_tokens?`<span>限免 ${fmtTok(m.free_tokens)} tokens，不计入单价</span>`:''}
+          ${estimated&&Array.isArray(range)&&range.length===2?`<span>全未命中至全命中：${fmtTok(range[0])} – ${fmtTok(range[1])} tokens</span>`:''}
+          ${m.tokens_per_cny?`<span>¥1 ≈ ${fmtTok(m.tokens_per_cny)} tokens</span>`:''}
+          ${rmb100c!=null&&Number(rmb100c)!==Number(rmb100)?`<span>含签到${fmt(checkinDays)}天 ${money(rmb100c)}/亿 token</span>`:''}
         ${m.official&&m.official.ratio!=null?(()=>{const o=m.official;
           const tip=o.cache_source==='inferred_session'
             ? '上游未上报缓存字段，命中率由本地会话连续性推算（识别到 '+Number(o.inferred_pairs||0)+' 对续聊）；按官方三档价重算后与我们的买号摊分成本相比'
@@ -4073,36 +4158,34 @@ function renderEstimate(){
               ? '上游没给缓存字段，也没有可推算的会话信息：官方成本按全部未命中计价，属于高估，因此这个倍率是偏保守的下界'
               : '同一批请求的真实 token 结构与缓存命中率，按官方三档价（命中/未命中/输出）重算后与我们的买号摊分成本相比');
           const tail=o.cache_source==='inferred_session'?'（推算）':(o.cache_source==='unknown'?'（下界）':'');
-          return `<div class="est-tile-meta"><span class="est-rate est-vs" title="${tip}">官方 API ×${Number(o.ratio).toFixed(3)}<span class="est-unit">${o.band==='peak'?' · 高峰价':(o.band==='offpeak'?' · 空闲价':'')}${o.cache_source==='unknown'?' · 缓存未知':(o.hit_rate!=null?' · 命中 '+Number(o.hit_rate).toFixed(1)+'%':'')}${tail}</span></span></div>`;
+          return `<div><span class="est-vs" title="${tip}">官方 API ×${Number(o.ratio).toFixed(3)}<span class="est-unit">${o.band==='peak'?' · 高峰价':(o.band==='offpeak'?' · 空闲价':'')}${o.cache_source==='unknown'?' · 缓存未知':(o.hit_rate!=null?' · 命中 '+Number(o.hit_rate).toFixed(1)+'%':'')}${tail}</span></span></div>`;
         })():''}
-        ${detail?`<div class="est-tile-meta est-dim">${esc(detail)}</div>`:''}
-        ${m.balance_scope?`<div class="est-tile-meta est-dim">${esc(m.balance_scope)}${usable!=null?` · 可用 ${fmt(usable)}`:''}</div>`:''}
-      </div>`;
+        </div>
+      </details>`;
     }).join('');
     const folded=unpriced.length
-      ? `<details class="est-folded"><summary>另有 ${unpriced.length} 个模型样本不足</summary>
-           <div class="est-folded-list">${unpriced.map(m=>`<span class="mono">${esc(m.model)}</span>`).join('')}</div>
-         </details>`
-      : '';
-    const body=priced.length?`<div class="est-tiles">${tiles}</div>`
-      :'<div class="est-empty">暂无可预估的模型（样本不足）</div>';
+      ? `<details class="est-folded" data-est-key="${esc(JSON.stringify([p.name]))}"><summary>${unpriced.length} 个模型暂无单价</summary>
+           <div class="est-folded-list">${unpriced.map(m=>`<span class="mono">${esc(m.model)} · ${esc(m.note||'待测')}</span>`).join('')}</div>
+         </details>` : '';
+    const body=priced.length?rows
+      :'<div class="est-empty">暂无可预估的模型</div>';
     blocks.push(`<div class="est-plat-block">
       <div class="est-plat-head">
         <span class="est-plat">${esc(PLATFORM_LABEL[p.name]||p.name)}</span>
         ${bal}
         <span class="est-meta">${known}/${total} 账号</span>
-        ${purchaseText?`<span class="est-meta">${esc(purchaseText)}</span>`:''}
       </div>
       ${errors.map(e=>`<div class="est-err">${esc(e)}</div>`).join('')}
       ${body}${folded}
     </div>`);
   }
-  html=blocks.join('');
-  // 同一份预估要同时喂总览摘要卡和「额度与倍率」页；两边都在 DOM 里，
-  // 只是非当前页时不可见，所以直接都写一遍。
-  for(const id of ['overview-estimate','capacity-estimate']){
-    const el=document.getElementById(id);
-    if(el) el.innerHTML=html||'<div class="empty">暂无数据</div>';
+  const html=blocks.length?`<div class="est-grid est-head"><span>平台 / 模型</span><span>单价 / Mtok</span><span>计价依据</span><span>预计剩余 Token</span></div>${blocks.join('')}`:'<div class="empty">暂无数据</div>';
+  for(const el of targets){
+    const opened=new Set(Array.from(el.querySelectorAll('details[open]'),node=>node.dataset.estKey));
+    el.innerHTML=html;
+    if(opened.size) el.querySelectorAll('details[data-est-key]').forEach(node=>{
+      node.open=opened.has(node.dataset.estKey);
+    });
   }
   const noteEl=document.getElementById('overview-estimate-note');
   const capNoteEl=document.getElementById('capacity-estimate-note');
@@ -4126,6 +4209,20 @@ document.getElementById('btn-capacity-refresh')?.addEventListener('click',functi
 document.getElementById('btn-usage-refresh').onclick=function(){
   return withBtn(this, async()=>{ const ok=await refreshView('usage',true); if(ok!==false) toast('用量数据已刷新'); });
 };
+const btnUsageAll=document.getElementById('btn-usage-all');
+function syncUsageAllButton(){
+  if(btnUsageAll) btnUsageAll.textContent=USAGE_SCOPE==='all'?'回到最近 500 条':'加载全部历史';
+}
+if(btnUsageAll) btnUsageAll.onclick=function(){
+  return withBtn(this, async()=>{
+    USAGE_SCOPE=USAGE_SCOPE==='all'?'recent':'all';
+    syncUsageAllButton();
+    if(USAGE_SCOPE==='all') toast('正在加载全部历史，首次可能需要约 1 分钟…');
+    const ok=await refreshView('usage',true);
+    if(ok!==false) toast(USAGE_SCOPE==='all'?'全部历史已加载':'已回到最近 500 条');
+  });
+};
+syncUsageAllButton();
 /* 使用记录 / 统计 切换：只切显示，不重新拉数据 */
 const usageTabs=[...document.querySelectorAll('.usage-tab')];
 function selectUsageTab(tab){

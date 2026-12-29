@@ -58,6 +58,17 @@ def isolated(path, names, extra=None):
                  HTTPException=HTTPException, CONFIG={}, log=lambda *_: None,
                  datetime=datetime)
     scope.update(extra or {})
+    # 归一函数（normalize_wb/trae/codearts）会调 split_engine_error 做「瞬时网络错误 vs
+    # 真异常」分类；它的两个正则常量是 ast.Assign，isolated() 默认只收 FunctionDef/
+    # ClassDef，所以这里显式补进来——否则每个用归一函数的隔离作用域都要手写一遍，
+    # 漏一个就是 NameError（本项目已踩过）。
+    if path.name == "router.py":
+        helper = [n for n in tree.body
+                  if isinstance(n, ast.FunctionDef) and n.name == "split_engine_error"]
+        if helper:
+            scope["_TRANSIENT_ERROR_RE"] = constant(path, "_TRANSIENT_ERROR_RE")
+            scope["_CREDENTIAL_ERROR_RE"] = constant(path, "_CREDENTIAL_ERROR_RE")
+            exec(compile(ast.Module(body=helper, type_ignores=[]), str(path), "exec"), scope)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), "exec"), scope)
     return scope
 
@@ -109,6 +120,7 @@ class GatewayTests(unittest.TestCase):
             "_raccoon_bill_link_for_request", "_raccoon_response_id",
             "_raccoon_session_key",
             "_estimate_at", "_action_status", "_request_target",
+            "_infer_trae_cache_rows", "_official_price_spec", "_official_cost_cny",
             "_media_supports_tag", "_trae_consumption_rate", "_trae_spend_rate",
             "_trae_consumed_amount",
             "_media_link_signature", "_media_download_allowed", "_media_link_target_ok",
@@ -122,7 +134,8 @@ class GatewayTests(unittest.TestCase):
             "_api_key_usage_log", "_api_key_note_usage", "_api_key_seconds_to_midnight",
             "_api_key_admit", "_api_key_release", "_api_key_public",
             "_api_key_model_allowed", "_api_key_path_allowed", "_api_key_parse_limits",
-            "_api_key_new_record", "_usage_from_payload", "_merge_usage"},
+            "_api_key_new_record", "_usage_from_payload", "_merge_usage",
+            "split_engine_error", "note_daily_chat_failure"},
             {"QWEN_WALLET_HISTORY": "", "RACCOON_WALLET_HISTORY": "",
              "CHECKIN_RESULT_PREFIX": constant(ROOT / "router.py", "CHECKIN_RESULT_PREFIX"),
              "TRAE_WALLET_HISTORY": "", "TRAE_SPEND_HISTORY": "",
@@ -156,7 +169,9 @@ class GatewayTests(unittest.TestCase):
              "datetime": datetime,
              "timedelta": timedelta,
              "urlsplit": __import__("urllib.parse", fromlist=["urlsplit"]).urlsplit,
-             "MEDIA_POST_PATHS": constant(ROOT / "router.py", "MEDIA_POST_PATHS")})
+             "MEDIA_POST_PATHS": constant(ROOT / "router.py", "MEDIA_POST_PATHS"),
+             "_TRANSIENT_ERROR_RE": constant(ROOT / "router.py", "_TRANSIENT_ERROR_RE"),
+             "_CREDENTIAL_ERROR_RE": constant(ROOT / "router.py", "_CREDENTIAL_ERROR_RE")})
 
     def test_loopback_bypasses_proxy(self):
         import urllib.request
@@ -251,6 +266,55 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(norm(None, 'qwenwork',
                               {'prompt_tokens': 100, 'total_tokens': 100,
                                'cached_tokens': 0})['cached'], 0)
+
+    def test_trae_cache_inference_uses_session_continuity(self):
+        """Trae 的 0 是占位：同账号同 system prompt 的连续会话应回填上一轮前缀。"""
+        infer = self.ns['_infer_trae_cache_rows']
+        base = {'platform': 'trae', 'account': 'a', 'system_sha': 'sys',
+                'cached': 0, 'at': 1000.0}
+        rows = [
+            dict(base, n_msgs=1, prompt=1000),
+            dict(base, n_msgs=3, prompt=1500, at=1010.0),
+            dict(base, n_msgs=5, prompt=2200, at=1020.0),
+            # 账号不同，不能跨账号复用
+            dict(base, account='b', n_msgs=3, prompt=1800, at=1030.0),
+            # 间隔超过窗口，不能当同一次会话
+            dict(base, n_msgs=7, prompt=2600, at=5000.0),
+            # 非 Trae 平台不动
+            dict(base, platform='workbuddy', n_msgs=2, prompt=9999, at=1030.0),
+        ]
+        self.assertEqual(infer(rows), 2)
+        self.assertEqual(rows[0]['cached'], 0)
+        self.assertEqual(rows[1]['cached'], 1000)
+        self.assertEqual(rows[2]['cached'], 1500)
+        self.assertEqual(rows[3]['cached'], 0)
+        self.assertEqual(rows[4]['cached'], 0)
+        self.assertEqual(rows[5]['cached'], 0)
+        self.assertEqual(rows[1]['cache_source'], 'inferred_session')
+
+    def test_official_cost_supports_trae_version_suffix(self):
+        """Trae 的 -1214 后缀应命中 deepseek-v4.1-flash 的官方三档价。"""
+        self.ns['CONFIG'] = {'official_pricing': {'models': {
+            'deepseek-v4.1-flash': {'unit': 1000000, 'cache_hit': 0.04,
+                                     'cache_miss': 2.0, 'output': 8.0}}}}
+        cost = self.ns['_official_cost_cny']
+        self.assertAlmostEqual(cost('DeepSeek-V4.1-Flash-1214', 1000000, 500000, 100000),
+                               1.82, places=6)
+        self.assertIsNone(cost('unknown-model', 1000000, 0, 0))
+
+    def test_trae_unpriced_zero_cost_is_unknown(self):
+        """引擎 priced=false 的 0 不是免费，网关要显示未知而不是 ¥0。"""
+        row = self.ns['Handler']._norm_usage_row(None, 'trae', {
+            'prompt_tokens': 1000, 'total_tokens': 1000,
+            'cost_cny': 0, 'priced': False, 'cached_tokens': 0,
+            'cached_reported': True})
+        self.assertIsNone(row['cost_cny'])
+
+    def test_trae_numeric_status_is_failure(self):
+        """Trae 的 status=502 必须转成 http 502，不能被前端当成成功。"""
+        row = self.ns['Handler']._norm_usage_row(None, 'trae', {
+            'prompt_tokens': 0, 'total_tokens': 0, 'status': 502})
+        self.assertEqual(row['outcome'], 'http 502')
 
     def test_bearer_scheme_is_case_insensitive(self):
         import email.message
@@ -953,6 +1017,62 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(clean['model_caps'], {})
         self.assertEqual(clean['disabled_models'], [])
 
+    def test_engine_error_split_keeps_transient_out_of_account_issues(self):
+        """传输层瞬时失败必须与凭证/额度异常分开。
+
+        2026-12-16 实测：三个 WB 号只是后台刷积分时上游掐断连接（RemoteDisconnected /
+        Errno 10054），引擎把它们写进 lastError，网关原样当「账号异常」挂了一整天，
+        而号本身余额、签到、请求全部正常。分类规则：整条文案都是传输层失败才算瞬时，
+        只要带凭证/额度/限流语义就按真异常（宁可多报，不把失效账号洗白）。
+        """
+        split = self.ns['split_engine_error']
+        transient_samples = [
+            "connection: RemoteDisconnected: Remote end closed connection without response",
+            "connection: URLError: [Errno 10054] 远程主机强迫关闭了一个现有的连接。",
+            "connection: Read timed out. (read timeout=30)",
+            "SSLEOFError: EOF occurred in violation of protocol",
+        ]
+        for text in transient_samples:
+            real, flaky = split(text)
+            self.assertIsNone(real, text)
+            self.assertEqual(flaky, text)
+
+        real_samples = [
+            "stream limit (model throttled)",
+            "登录已过期 (HTTP 401)，请重新登录",
+            "HTTP 403 (account banned)",
+            "refresh token 已被吊销 (invalid_grant)，请重新扫码登录",
+            "6004 配额耗尽",
+            # 连接字样 + 凭证语义并存：必须按真异常
+            "connection: HTTP 401 token expired",
+        ]
+        for text in real_samples:
+            real, flaky = split(text)
+            self.assertEqual(real, text, text)
+            self.assertIsNone(flaky, text)
+
+        self.assertEqual(split(""), (None, None))
+        self.assertEqual(split(None), (None, None))
+
+    def test_wb_normalize_routes_transport_error_to_transient_field(self):
+        """normalize_wb：连接抖动写 transient_error，last_error 留空。"""
+        normalize = self.ns['normalize_wb']
+        flaky = normalize({
+            'nickname': '33e215c7',
+            'lastError': 'connection: RemoteDisconnected: Remote end closed connection',
+        })
+        self.assertIsNone(flaky['last_error'])
+        self.assertEqual(
+            flaky['transient_error'],
+            'connection: RemoteDisconnected: Remote end closed connection',
+        )
+        broken = normalize({
+            'nickname': '青',
+            'lastError': '登录已过期 (HTTP 401)，请重新登录',
+        })
+        self.assertEqual(broken['last_error'], '登录已过期 (HTTP 401)，请重新登录')
+        self.assertIsNone(broken['transient_error'])
+
     def test_wb_can_checkin_false_after_signed_today(self):
         """引擎 canCheckin 是静态标记：签到后仍为 true，不能直接透传。
 
@@ -1468,6 +1588,34 @@ class GatewayTests(unittest.TestCase):
                          'credits': {}})
         self.assertFalse(disabled['enabled'])
         self.assertIsNone(disabled['remain'])
+
+    def test_trae_stale_rate_limit_is_a_note_not_an_account_issue(self):
+        """4011 只冷却 60 秒；引擎已 ready 且无冷却时，旧 lastError 不能算账号异常。"""
+        norm = self.ns['normalize_trae']
+        stale = norm({'realm': 'cn', 'enabled': True, 'status': 'ready',
+                      'credits': {'remain': 10, 'limit': 100},
+                      'lastError': 'Trae 4011: rate limited'})
+        self.assertIsNone(stale['last_error'])
+        self.assertEqual(stale['last_note'], 'Trae 4011: rate limited')
+        hot = norm({'realm': 'cn', 'enabled': True, 'status': 'ready',
+                    'cooldownFor': 60,
+                    'credits': {'remain': 10, 'limit': 100},
+                    'lastError': 'Trae 4011: rate limited'})
+        self.assertEqual(hot['last_error'], 'Trae 4011: rate limited')
+
+    def test_daily_chat_network_failure_is_flaky_not_account_issue(self):
+        """每日对话的 SSL 握手超时是网络问题，不能写成 daily_chat_error。"""
+        note = self.ns['note_daily_chat_failure']
+        row = {}
+        note(row, '每日活跃对话未完成（网页通道失败：TimeoutError: _ssl.c:993: '
+                  'The handshake operation timed out（已重试 1 次））', 123)
+        self.assertNotIn('daily_chat_error', row)
+        self.assertIn('每日活跃对话未完成', row['transient_error'])
+        self.assertNotIn('每日活跃对话：每日活跃对话', row['transient_error'])
+        business = {}
+        note(business, '每日活跃对话未完成（余额不足）', 456)
+        self.assertEqual(business['daily_chat_error'], '每日活跃对话未完成（余额不足）')
+        self.assertEqual(business['daily_chat_error_at'], 456)
 
     def test_trae_wiring(self):
         paths = constant(ROOT / 'router.py', 'CHECKIN_PATHS')
@@ -4400,6 +4548,106 @@ console.log('dashboard accounts: realm grouping, continuous seq, single-realm fa
                                 text=True, encoding='utf-8', capture_output=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_dashboard_transient_error_not_shown_as_account_issue(self):
+        """账号页/总览：网络抖动不能渲染成「账号异常」。
+
+        2026-12-16：三个 WB 号因上游掐断连接被引擎写进 lastError，网关原样判成
+        账号异常，用户看到一串桔色标签而号完全正常。网关已在 normalize_wb 里把
+        传输层失败拆到 transient_error；这里钉死前端只把真异常标红，瞬时错误
+        走灰字备注，且异常优先排序里排在真异常之后。
+        """
+        import subprocess
+        script = r'''
+const vm=require('node:vm'), assert=require('node:assert/strict');
+function extractFn(name){
+  const start=html.indexOf('function '+name+'(');
+  assert.ok(start>=0, name+' not found');
+  let i=html.indexOf('{',start), depth=0, end=-1;
+  for(;i<html.length;i++){
+    const c=html[i];
+    if(c==='{') depth++;
+    else if(c==='}'){ depth--; if(depth===0){ end=i+1; break; } }
+  }
+  assert.ok(end>0, name+' unbalanced');
+  return html.slice(start,end);
+}
+const stubs=`
+const REALM_LABEL={cn:'国内版',intl:'国际版'};
+const PLATFORM_LABEL={workbuddy:'WorkBuddy'};
+let ACC_PLATFORMS=[];
+function knownNumber(v){return (v===null||v===undefined||v===''||typeof v==='boolean'||!Number.isFinite(Number(v)))?null:Number(v);}
+function fmt(n){return Math.round(n).toLocaleString();}
+function esc(s){return String(s===null||s===undefined?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+function realmPill(a){return '<span class="rt">'+(a.realm||'-')+'</span>';}
+function intlPunched(a){return false;}
+function safeHistoryText(s){return String(s===null||s===undefined?'':s);}
+function balanceSummary(accounts){
+  const active=accounts.filter(a=>a.enabled);
+  const known=active.map(a=>knownNumber(a.remain)).filter(v=>v!==null);
+  return {value:known.length?known.reduce((a,b)=>a+b,0):null,known:known.length,total:active.length};
+}
+var __store={};
+const document={
+  getElementById:(id)=>({
+    value:id==='acc-issue-first'?'1':'',
+    checked:id==='acc-issue-first',
+    get textContent(){return '';},
+    set textContent(v){__store['txt:'+id]=v;},
+    get innerHTML(){return __store[id]||'';},
+    set innerHTML(v){__store[id]=v;},
+  }),
+  querySelectorAll:()=>[],
+};
+`;
+const ctx={console,Math,Number,String,JSON,Date,Object,Array};
+vm.createContext(ctx);
+vm.runInContext(stubs+'\n'+extractFn('renderPlatforms'),ctx);
+const store=vm.runInContext('__store',ctx);
+const render=(platforms)=>{ctx.renderPlatforms(platforms);return store['platforms']||'';};
+
+const out=render([{name:'workbuddy',health:true,inflight:0,base_url:'x',observed_at:'',
+  data_state:'ok',balance_state:'ok',accounts:[
+  {name:'flaky',realm:'cn',remain:100,size:1000,enabled:true,checked_in:true,
+   transient_error:'connection: RemoteDisconnected: Remote end closed connection'},
+  {name:'broken',realm:'cn',remain:100,size:1000,enabled:true,checked_in:true,
+   last_error:'登录已过期 (HTTP 401)，请重新登录'},
+]}]);
+// 瞬时错误：灰字备注 + 明确「引擎自动重试」，不冒充凭证问题
+assert.ok(/网络抖动（引擎自动重试）/.test(out),'瞬时错误应显示为网络抖动备注');
+assert.ok(out.includes('connection: RemoteDisconnected'),'瞬时错误原文应可查');
+// 真异常照旧显示
+assert.ok(out.includes('登录已过期 (HTTP 401)'),'凭证异常必须保留');
+// 异常优先排序：真异常排在网络抖动之前
+assert.ok(out.indexOf('登录已过期 (HTTP 401)')<out.indexOf('网络抖动（引擎自动重试）'),
+  '真异常应排在网络抖动之前');
+
+// 状态筛选：identity 只认真异常，flaky 只看瞬时
+const filterVals={'acc-platform-filter':'','acc-realm-filter':'','acc-state-filter':'identity','acc-search':''};
+const fCtx={console,Math,Number,String,JSON,Date,Object,Array};
+vm.createContext(fCtx);
+vm.runInContext(
+  stubs.replace(/var __store=\{\};[\s\S]*?\};/,
+    "var __store={};const document={getElementById:(id)=>({value:("+JSON.stringify(filterVals)+")[id]||'',checked:false,get textContent(){return '';},set textContent(v){__store['txt:'+id]=v;},get innerHTML(){return __store[id]||'';},set innerHTML(v){__store[id]=v;}}),querySelectorAll:()=>[]};")
+  +'\n'+extractFn('renderPlatforms'),
+  fCtx
+);
+const fStore=vm.runInContext('__store',fCtx);
+fCtx.renderPlatforms([{name:'workbuddy',health:true,inflight:0,base_url:'x',observed_at:'',
+  data_state:'ok',balance_state:'ok',accounts:[
+  {name:'flaky',realm:'cn',remain:100,size:1000,enabled:true,transient_error:'connection: x'},
+  {name:'broken',realm:'cn',remain:100,size:1000,enabled:true,last_error:'HTTP 401'},
+]}]);
+const identityHtml=fStore['platforms']||'';
+assert.ok(identityHtml.includes('broken'),'凭证筛选应保留真异常');
+assert.ok(!identityHtml.includes('flaky'),'凭证筛选不应把网络抖动算进来');
+
+console.log('dashboard: transient network error separated from account issues passed');
+'''
+        script = "const html=" + json.dumps(_DASHBOARD_HTML) + ";" + chr(10) + script
+        result = subprocess.run(['node', '-'], input=script,
+                                text=True, encoding='utf-8', capture_output=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_dashboard_api_keys_render_masks_secret(self):
         """API Keys 列表只渲染前缀，不在 DOM 里出现完整 Key。"""
         import subprocess
@@ -4708,6 +4956,20 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  run("EST_CACHE={ts:Date.now(),data:{platforms:[{name:'workbuddy',balance:100,known:1,total:1,purchase:{price_cny:6,initial_credits:2000,rmb_per_credit:0.003,daily_checkin_credits:100,checkin_days:30},models:[{model:'ds',rate_per_mtok:51.02,est_tokens:1960015,rmb_per_mtok:0.15306,rmb_per_mtok_checkin:0.061224,tokens_per_cny:6532010,note:'x',samples:3}]}]}};renderEstimate()");
  assert.match(el('overview-estimate').innerHTML,/含签到30天/);
  assert.match(el('overview-estimate').innerHTML,/¥6\.12/);
+ // 模型余额未知时不要套用平台余额，限时池按账号计数，不与逐笔扣费混淆。
+ run("EST_CACHE.data.platforms=[{name:'raccoon',balance:200,models:[{model:'m1',model_balance:null,rate_source:'limited_pool',samples:2,rate_per_mtok:1.214,est_tokens:2000000,note:'<img src=x>'},{model:'m2',rate_source:'measured',samples:2,sample_tokens:900000,rate_per_mtok:3,est_tokens:3000000},{model:'m3',rate_source:'measured_7d',balance_scope:'全平台',samples:5,rate_per_mtok:6,est_tokens:4000000}]}];renderEstimate()");
+ const estimateHtml=el('capacity-estimate').innerHTML;
+ assert.equal((estimateHtml.match(/est-grid est-head/g)||[]).length,1);
+ assert.match(estimateHtml,/限时池估算[\s\S]*2 个账号/);
+ assert.match(estimateHtml,/余额待测/);
+ assert.doesNotMatch(estimateHtml,/2\.00M|3\.00M|<img/);
+ assert.match(estimateHtml,/样本不足/);
+ assert.match(estimateHtml,/平台均价[\s\S]*5 天/);
+ assert.match(estimateHtml,/4\.00M/);
+ assert.equal(el('overview-estimate').innerHTML,estimateHtml);
+ run("EST_CACHE.data.platforms[0].models=[{model:'ds',model_balance:0,rate_source:'measured_dominant',rate_per_mtok:4.2461,est_tokens:0}];renderEstimate()");
+ assert.match(el('overview-estimate').innerHTML,/平台均价代估/);
+ assert.match(el('overview-estimate').innerHTML,/class="est-forecast">0<\/span>/);
  // Manual refresh must force the estimate; the 30s auto refresh must keep the 5-minute cache.
  let estimateCalls=[];
  fetchImpl=async p=>{
@@ -4772,6 +5034,10 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
  assert.equal(run("balanceSummary([{enabled:true,remain:null}]).value"),null);
  assert.equal(run("balanceSummary([{enabled:true,remain:0}]).value"),0);
  run("renderUsageStats([{credit:0}])");assert.match(el('usage-stats').innerHTML,/0\.00/);
+ run("renderUsageStats([{cost_cny:1.23},{cost_cny:2.5},{cost_cny:null}])");
+ assert.match(el('usage-stats').innerHTML,/参考成本/);
+ assert.match(el('usage-stats').innerHTML,/¥3\.73/);
+ assert.match(el('usage-stats').innerHTML,/成本覆盖 2\/3/);
  run("pushHistory('partial',{ok:false,partial:true},'detail','');pushHistory('skip','skipped','detail','')");
 	 assert.match(el('task-history').innerHTML,/部分失败/);assert.match(el('task-history').innerHTML,/已跳过/);
 	 assert.equal(run("localStorage.getItem('gh_task_history_v1')!==null"),true);
@@ -5609,6 +5875,25 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         self.assertTrue(b["disabled"], "credential_invalid 不参与调度")
         self.assertEqual(b["device_bound"], "unbound")
 
+    def test_raccoon_expired_credential_is_not_marked_pending(self):
+        """FRA locallyExpired / credential_invalid 要标过期，不能再显示「待签」。"""
+        norm = self.ns['normalize_raccoon']
+        a = norm({'uid': 'u1', 'credits': 0, 'checked_in': '',
+                  'device_bound': 'bound', 'status': 'unknown',
+                  'locally_expired': True,
+                  'refresh_error': '小浣熊 refresh_token 已失效（HTTP 401，code 200003），需重新登录'})
+        self.assertEqual(a['account_status'], 'expired')
+        self.assertIn('需重新登录', a['last_error'])
+        self.assertFalse(a['can_checkin'])
+        b = norm({'uid': 'u2', 'credits': 0, 'checked_in': '',
+                  'status': 'credential_invalid'})
+        self.assertEqual(b['account_status'], 'expired')
+        self.assertFalse(b['can_checkin'])
+        ok = norm({'uid': 'u3', 'credits': 1, 'checked_in': '',
+                   'device_bound': 'bound', 'status': 'valid'})
+        self.assertIsNone(ok['account_status'])
+        self.assertTrue(ok['can_checkin'])
+
     def test_fra_logs_preserve_cache_reported_tristate(self):
         """cached_reported 必须原样透传：None/False/True 三种语义不能压成一个。"""
         scope = self._fra_scope()
@@ -5881,6 +6166,74 @@ const reply=(data,status=200)=>({ok:status>=200&&status<300,status,json:async()=
         # 视频那条老路径不受影响
         vid = obj._abs_media_url("/v1/videos/a/content?t=1")
         self.assertTrue(vid.startswith("https://hub.example.com/v1/videos/a/content?t=1&gw_exp="))
+
+    def test_r2h_accounts_translate_to_raccoon_overview_and_points(self):
+        """raccoon2api-hub 的账号行要能被网关现有 Raccoon 看板消费。"""
+        scope = isolated(
+            ROOT / "router.py",
+            {"_r2h_accounts_to_overview", "_r2h_accounts_to_points",
+             "_r2h_account_credits", "_r2h_num"},
+            {"time": time})
+        raw = {"accounts": [{
+            "uid": "8329930", "nickname": "用户", "disabled": False,
+            "cooling": False, "restricted": False,
+            "device_bound": "bound", "active_concurrent": 1,
+            "credits": {"remain": 10221.0, "expiring": 50.0,
+                         "expire_at": 1798761600},
+            "checkin": {"ok": True, "checked_at": "2026-12-28T09:00:00"},
+        }]}
+        overview = scope["_r2h_accounts_to_overview"](raw)["accounts"][0]
+        self.assertEqual(overview["uid"], "8329930")
+        self.assertEqual(overview["credits"], 10221.0)
+        self.assertEqual(overview["checked_in"], "2026-12-28")
+        self.assertEqual(overview["device_bound"], "bound")
+        self.assertEqual(overview["in_flight"], 1)
+        self.assertFalse(overview["disabled"])
+        points = scope["_r2h_accounts_to_points"](raw)["accounts"][0]
+        self.assertEqual(points["remain"], 10221.0)
+        self.assertEqual(points["audit"]["expire"], 1798761600.0)
+        self.assertEqual(points["audit"]["expire_points"], 50.0)
+
+    def test_r2h_usage_rows_feed_gateway_request_events_and_days(self):
+        """r2h 的 usage.jsonl 字段要翻成网关 /api/usage 能直接读的事件。"""
+        scope = isolated(
+            ROOT / "router.py",
+            {"_r2h_usage_to_requests", "_r2h_usage_day",
+             "_r2h_usage_rows_raw", "_r2h_num"},
+            {"time": time})
+        raw = {"rows": [{
+            "ts": 1798450000, "kind": "chat", "model": "sn-deepseek-v4-1-flash-1017",
+            "account": "8329930", "stream": True, "status": 200,
+            "elapsed_ms": 1234,
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20,
+                      "total_tokens": 120,
+                      "prompt_tokens_details": {"cached_tokens": 80}},
+        }]}
+        out = scope["_r2h_usage_to_requests"](raw)
+        self.assertEqual(len(out["events"]), 1)
+        ev = out["events"][0]
+        self.assertEqual(ev["account"], "8329930")
+        self.assertEqual(ev["total_tokens"], 120)
+        self.assertEqual(ev["cached_tokens"], 80)
+        self.assertTrue(ev["time"].startswith("20"))
+        self.assertEqual(out["requests"], out["events"])
+        day = scope["_r2h_usage_day"](raw)
+        self.assertEqual(day["requests"], 1)
+        self.assertEqual(day["total_tokens"], 120.0)
+        self.assertEqual(len(day["days"]), 1)
+
+    def test_r2h_checkin_maps_manual_pool_and_fail_counts(self):
+        """r2h 签到返回不是 JobResult；必须转成 ok/failed/skipped 计数。"""
+        scope = isolated(ROOT / "router.py", {"_r2h_checkin_to_job"}, {})
+        raw = {"ok": False, "results": [
+            {"uid": "u1", "ok": True, "status": "ok", "message": "到账"},
+            {"uid": "u2", "ok": True, "status": "already", "message": "已签"},
+            {"uid": "u3", "ok": False, "status": "manual", "message": "需滑块"},
+            {"uid": "u4", "ok": False, "status": "failed", "message": "token 失效"},
+        ]}
+        job = scope["_r2h_checkin_to_job"](raw)
+        self.assertEqual((job["ok"], job["failed"], job["skipped"]), (2, 1, 1))
+        self.assertTrue(any("u3: manual" in line for line in job["details"]))
 
 if __name__ == '__main__':
     unittest.main()
